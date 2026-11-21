@@ -141,6 +141,8 @@
 //!
 //! - `name = "..."` - Channel identifier (required)
 //! - `address = "..."` - Channel path/address (optional)
+//! - `title = "..."` - Channel title (optional)
+//! - `summary = "..."` - Channel summary (optional)
 //! - `description = "..."` - Channel description (optional)
 //! - `tags = ["a", "b"]` - Tag names for this channel (optional)
 //!
@@ -151,6 +153,8 @@
 //! - `name = "..."` - Operation identifier (required)
 //! - `action = "send"|"receive"` - Operation type (required)
 //! - `channel = "..."` - Channel reference (required)
+//! - `title = "..."` - Operation title (optional)
+//! - `summary = "..."` - Operation summary (optional)
 //! - `description = "..."` - Operation description (optional)
 //! - `messages = [Type1, Type2, ...]` - Message types available for this operation (optional)
 //! - `reply(...)` - Reply information for request/reply operations (optional)
@@ -1002,11 +1006,9 @@ pub fn derive_asyncapi(input: TokenStream) -> TokenStream {
             } else {
                 quote! { None }
             };
-            let channel_description = if let Some(d) = &channel.description {
-                quote! { Some(#d.to_string()) }
-            } else {
-                quote! { None }
-            };
+            let title = optional_string(&channel.title);
+            let summary = optional_string(&channel.summary);
+            let description = optional_string(&channel.description);
 
             // Generate channel parameters
             let parameters = if channel.parameters.is_empty() {
@@ -1128,9 +1130,11 @@ pub fn derive_asyncapi(input: TokenStream) -> TokenStream {
                     #name.to_string(),
                     asyncapi_rust::Channel {
                         address: #address,
+                        title: #title,
+                        summary: #summary,
+                        description: #description,
                         messages: #messages_field,
                         parameters: #parameters,
-                        description: #channel_description,
                         tags: #channel_tags,
                     }
                 );
@@ -1171,11 +1175,9 @@ pub fn derive_asyncapi(input: TokenStream) -> TokenStream {
                 .to_compile_error();
             }
 
-            let operation_description = if let Some(d) = &operation.description {
-                quote! { Some(#d.to_string()) }
-            } else {
-                quote! { None }
-            };
+            let title = optional_string(&operation.title);
+            let summary = optional_string(&operation.summary);
+            let description = optional_string(&operation.description);
 
             let operation_tags = match tag_refs(&operation.tags, &format!("operation '{}'", name)) {
                 Ok(tokens) => tokens,
@@ -1407,9 +1409,11 @@ pub fn derive_asyncapi(input: TokenStream) -> TokenStream {
                         channel: asyncapi_rust::ChannelRef {
                             reference: format!("#/channels/{}", #channel_ref),
                         },
+                        title: #title,
+                        summary: #summary,
+                        description: #description,
                         messages: #messages_field,
                         bindings: #bindings,
-                        description: #operation_description,
                         reply: #reply_field,
                         tags: #operation_tags,
                     }
@@ -1550,6 +1554,14 @@ pub fn derive_asyncapi(input: TokenStream) -> TokenStream {
     };
 
     TokenStream::from(expanded)
+}
+
+/// `Some("...".to_string())` for a set attribute, `None` otherwise.
+fn optional_string(value: &Option<String>) -> proc_macro2::TokenStream {
+    match value {
+        Some(s) => quote! { Some(#s.to_string()) },
+        None => quote! { None },
+    }
 }
 
 #[cfg(test)]
