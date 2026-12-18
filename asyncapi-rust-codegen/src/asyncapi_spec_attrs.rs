@@ -1,6 +1,104 @@
 //! Utilities for parsing asyncapi spec-level attributes
 
+use crate::extensions::{ExtensionMeta, parse_extensions_into};
+use syn::spanned::Spanned;
 use syn::{Attribute, LitStr, Path};
+
+/// Convert a parsed type into the plain type path the message lists require.
+///
+/// Message lists are turned into `#path::asyncapi_message_names()` calls, which
+/// only works for a generic-free path. Parsing the list as `Type` rather than
+/// `Path` lets us reject everything else with a diagnostic that names the
+/// offending type, instead of letting a generic argument fail deep inside
+/// `syn`'s path parser as "comparison operators cannot be chained" followed by
+/// "proc-macro derive produced unparsable tokens" (#23).
+fn message_type_path(ty: syn::Type, attr_name: &str) -> syn::Result<Path> {
+    let syn::Type::Path(type_path) = &ty else {
+        return Err(syn::Error::new_spanned(
+            &ty,
+            format!(
+                "`{attr_name}` expects a type path, e.g. `MyMessage` or `crate::msgs::MyMessage`"
+            ),
+        ));
+    };
+
+    if type_path.qself.is_some() {
+        return Err(syn::Error::new_spanned(
+            &ty,
+            format!("`{attr_name}` does not support qualified paths; use a plain type path"),
+        ));
+    }
+
+    if let Some(segment) = type_path
+        .path
+        .segments
+        .iter()
+        .find(|segment| !segment.arguments.is_none())
+    {
+        return Err(syn::Error::new_spanned(
+            &ty,
+            format!(
+                "`{attr_name}` does not support generic types, but `{}` has generic arguments. \
+                 Use a concrete type alias instead, e.g. `type MyMessage = Wrapper<Inner>;`",
+                segment.ident
+            ),
+        ));
+    }
+
+    Ok(type_path.path.clone())
+}
+
+/// Parse `tags = ["a", "b"]` from nested meta.
+///
+/// Tag references are plain names; they are resolved against the
+/// `#[asyncapi_tag(...)]` declarations when the spec is generated, so an
+/// unknown name becomes a compile error rather than a dangling `$ref`.
+fn extract_tag_names(nested: &syn::meta::ParseNestedMeta) -> syn::Result<Vec<String>> {
+    use syn::Token;
+    use syn::punctuated::Punctuated;
+
+    let _ = nested.value()?;
+    let content;
+    syn::bracketed!(content in nested.input);
+    let names: Punctuated<LitStr, Token![,]> =
+        content.parse_terminated(|stream| stream.parse(), Token![,])?;
+    Ok(names.into_iter().map(|lit| lit.value()).collect())
+}
+
+/// Extract a tag declaration from `#[asyncapi_tag(name = "...", description = "...")]`
+fn extract_tag_def(attr: &Attribute) -> syn::Result<TagMeta> {
+    let mut name = None;
+    let mut description = None;
+    let mut extensions = Vec::new();
+
+    attr.parse_nested_meta(|nested| {
+        if nested.path.is_ident("name") {
+            let value = nested.value()?;
+            let s: LitStr = value.parse()?;
+            name = Some(s.value());
+        } else if nested.path.is_ident("description") {
+            let value = nested.value()?;
+            let s: LitStr = value.parse()?;
+            description = Some(s.value());
+        } else if nested.path.is_ident("extensions") {
+            parse_extensions_into(&nested, &mut extensions)?;
+        }
+        Ok(())
+    })?;
+
+    let Some(name) = name else {
+        return Err(syn::Error::new_spanned(
+            attr,
+            "`#[asyncapi_tag(...)]` requires `name = \"...\"`",
+        ));
+    };
+
+    Ok(TagMeta {
+        name,
+        description,
+        extensions,
+    })
+}
 
 /// AsyncAPI spec metadata extracted from attributes
 #[derive(Debug, Default, Clone)]
@@ -12,6 +110,23 @@ pub struct AsyncApiSpecMeta {
     pub channels: Vec<ChannelMeta>,
     pub operations: Vec<OperationMeta>,
     pub message_types: Vec<Path>,
+    /// Tags declared with #[asyncapi_tag(...)], becoming components.tags
+    pub tag_defs: Vec<TagMeta>,
+    /// Tag names referenced from #[asyncapi(tags = [...])] for info.tags
+    pub tags: Vec<String>,
+    /// Extensions on the document root, from `extensions(...)`
+    pub extensions: Vec<ExtensionMeta>,
+    /// Extensions on the Info object, from `info_extensions(...)`
+    pub info_extensions: Vec<ExtensionMeta>,
+}
+
+/// A tag declared with `#[asyncapi_tag(name = "...", description = "...")]`
+#[derive(Debug, Clone)]
+pub struct TagMeta {
+    pub name: String,
+    pub description: Option<String>,
+    /// Specification extensions from `extensions("x-..." = ...)`
+    pub extensions: Vec<ExtensionMeta>,
 }
 
 /// Server metadata
@@ -24,6 +139,9 @@ pub struct ServerMeta {
     pub description: Option<String>,
     pub variables: Vec<ServerVariableMeta>,
     pub mqtt: Option<MqttServerBindingsMeta>,
+    pub tags: Vec<String>,
+    /// Specification extensions from `extensions("x-..." = ...)`
+    pub extensions: Vec<ExtensionMeta>,
 }
 
 #[derive(Debug, Clone)]
@@ -59,6 +177,8 @@ pub struct ServerVariableMeta {
     pub default: Option<String>,
     pub enum_values: Vec<String>,
     pub examples: Vec<String>,
+    /// Specification extensions from `extensions("x-..." = ...)`
+    pub extensions: Vec<ExtensionMeta>,
 }
 
 /// Channel metadata
@@ -66,9 +186,13 @@ pub struct ServerVariableMeta {
 pub struct ChannelMeta {
     pub name: String,
     pub address: Option<String>,
-    #[allow(dead_code)] // Reserved for future use
+    pub title: Option<String>,
+    pub summary: Option<String>,
     pub description: Option<String>,
     pub parameters: Vec<ParameterMeta>,
+    pub tags: Vec<String>,
+    /// Specification extensions from `extensions("x-..." = ...)`
+    pub extensions: Vec<ExtensionMeta>,
 }
 
 /// Channel parameter metadata
@@ -80,6 +204,8 @@ pub struct ParameterMeta {
     pub enum_values: Vec<String>,
     pub examples: Vec<String>,
     pub location: Option<String>,
+    /// Specification extensions from `extensions("x-..." = ...)`
+    pub extensions: Vec<ExtensionMeta>,
 }
 
 /// Operation metadata
@@ -88,10 +214,34 @@ pub struct OperationMeta {
     pub name: String,
     pub action: String, // "send" or "receive"
     pub channel: String,
-    #[allow(dead_code)] // Reserved for future use
+    pub title: Option<String>,
+    pub summary: Option<String>,
     pub description: Option<String>,
     pub messages: Vec<Path>,
     pub mqtt: Option<OperationMqttBindingsMeta>,
+    pub reply: Option<OperationReplyMeta>,
+    pub tags: Vec<String>,
+    /// Specification extensions from `extensions("x-..." = ...)`
+    pub extensions: Vec<ExtensionMeta>,
+}
+
+/// Reply metadata from `reply(...)` inside `#[asyncapi_operation(...)]`
+#[derive(Debug, Clone, Default)]
+pub struct OperationReplyMeta {
+    pub channel: Option<String>,
+    pub address: Option<ReplyAddressMeta>,
+    pub messages: Vec<Path>,
+    /// Specification extensions from `extensions("x-..." = ...)`
+    pub extensions: Vec<ExtensionMeta>,
+}
+
+/// Reply address metadata from `address(...)` inside `reply(...)`
+#[derive(Debug, Clone)]
+pub struct ReplyAddressMeta {
+    pub location: String,
+    pub description: Option<String>,
+    /// Specification extensions from `extensions("x-..." = ...)`
+    pub extensions: Vec<ExtensionMeta>,
 }
 
 #[derive(Debug, Clone)]
@@ -139,9 +289,17 @@ pub fn extract_asyncapi_spec_meta(attrs: &[Attribute]) -> syn::Result<AsyncApiSp
                     let value = nested.value()?;
                     let s: syn::LitStr = value.parse()?;
                     meta.description = Some(s.value());
+                } else if nested.path.is_ident("tags") {
+                    meta.tags = extract_tag_names(&nested)?;
+                } else if nested.path.is_ident("extensions") {
+                    parse_extensions_into(&nested, &mut meta.extensions)?;
+                } else if nested.path.is_ident("info_extensions") {
+                    parse_extensions_into(&nested, &mut meta.info_extensions)?;
                 }
                 Ok(())
             })?;
+        } else if attr.path().is_ident("asyncapi_tag") {
+            meta.tag_defs.push(extract_tag_def(attr)?);
         } else if attr.path().is_ident("asyncapi_server") {
             // Parse server attributes
             if let Some(server) = extract_server(attr)? {
@@ -172,13 +330,18 @@ fn extract_message_types(attr: &Attribute) -> syn::Result<Vec<Path>> {
     use syn::punctuated::Punctuated;
 
     // Parse comma-separated list of type paths (e.g., super::messages::Operation, MyType)
-    let types = attr.parse_args_with(Punctuated::<Path, Token![,]>::parse_terminated)?;
-    Ok(types.into_iter().collect())
+    let types = attr.parse_args_with(Punctuated::<syn::Type, Token![,]>::parse_terminated)?;
+    types
+        .into_iter()
+        .map(|ty| message_type_path(ty, "asyncapi_messages"))
+        .collect()
 }
 
 /// Extract server metadata from `#[asyncapi_server(...)]` attribute
 fn extract_server(attr: &Attribute) -> syn::Result<Option<ServerMeta>> {
+    let mut extensions = Vec::new();
     let mut name = None;
+    let mut tags = Vec::new();
     let mut host = None;
     let mut protocol = None;
     let mut pathname = None;
@@ -216,6 +379,10 @@ fn extract_server(attr: &Attribute) -> syn::Result<Option<ServerMeta>> {
             if let Some(var) = extract_mqtt_server_bindings(&nested)? {
                 mqtt = Some(var);
             }
+        } else if nested.path.is_ident("tags") {
+            tags = extract_tag_names(&nested)?;
+        } else if nested.path.is_ident("extensions") {
+            parse_extensions_into(&nested, &mut extensions)?;
         }
         Ok(())
     })?;
@@ -232,6 +399,8 @@ fn extract_server(attr: &Attribute) -> syn::Result<Option<ServerMeta>> {
         description,
         variables,
         mqtt,
+        tags,
+        extensions,
     }))
 }
 
@@ -329,6 +498,7 @@ fn extract_mqtt_server_bindings(
 fn extract_server_variable(
     nested: &syn::meta::ParseNestedMeta,
 ) -> syn::Result<Option<ServerVariableMeta>> {
+    let mut extensions = Vec::new();
     let mut name = None;
     let mut description = None;
     let mut default = None;
@@ -364,6 +534,8 @@ fn extract_server_variable(
             let values: syn::punctuated::Punctuated<syn::LitStr, syn::Token![,]> =
                 content.parse_terminated(|stream| stream.parse(), syn::Token![,])?;
             examples = values.iter().map(|lit| lit.value()).collect();
+        } else if inner.path.is_ident("extensions") {
+            parse_extensions_into(&inner, &mut extensions)?;
         }
         Ok(())
     })?;
@@ -377,13 +549,18 @@ fn extract_server_variable(
         default,
         enum_values,
         examples,
+        extensions,
     }))
 }
 
 /// Extract channel metadata from `#[asyncapi_channel(...)]` attribute
 fn extract_channel(attr: &Attribute) -> syn::Result<Option<ChannelMeta>> {
+    let mut extensions = Vec::new();
     let mut name = None;
+    let mut tags = Vec::new();
     let mut address = None;
+    let mut title = None;
+    let mut summary = None;
     let mut description = None;
     let mut parameters = Vec::new();
 
@@ -396,6 +573,14 @@ fn extract_channel(attr: &Attribute) -> syn::Result<Option<ChannelMeta>> {
             let value = nested.value()?;
             let s: syn::LitStr = value.parse()?;
             address = Some(s.value());
+        } else if nested.path.is_ident("title") {
+            let value = nested.value()?;
+            let s: syn::LitStr = value.parse()?;
+            title = Some(s.value());
+        } else if nested.path.is_ident("summary") {
+            let value = nested.value()?;
+            let s: syn::LitStr = value.parse()?;
+            summary = Some(s.value());
         } else if nested.path.is_ident("description") {
             let value = nested.value()?;
             let s: syn::LitStr = value.parse()?;
@@ -405,6 +590,10 @@ fn extract_channel(attr: &Attribute) -> syn::Result<Option<ChannelMeta>> {
             if let Some(param) = extract_channel_parameter(&nested)? {
                 parameters.push(param);
             }
+        } else if nested.path.is_ident("tags") {
+            tags = extract_tag_names(&nested)?;
+        } else if nested.path.is_ident("extensions") {
+            parse_extensions_into(&nested, &mut extensions)?;
         }
         Ok(())
     })?;
@@ -416,8 +605,12 @@ fn extract_channel(attr: &Attribute) -> syn::Result<Option<ChannelMeta>> {
     Ok(Some(ChannelMeta {
         name,
         address,
+        title,
+        summary,
         description,
         parameters,
+        tags,
+        extensions,
     }))
 }
 
@@ -425,6 +618,7 @@ fn extract_channel(attr: &Attribute) -> syn::Result<Option<ChannelMeta>> {
 fn extract_channel_parameter(
     nested: &syn::meta::ParseNestedMeta,
 ) -> syn::Result<Option<ParameterMeta>> {
+    let mut extensions = Vec::new();
     let mut name = None;
     let mut description = None;
     let mut default = None;
@@ -463,6 +657,8 @@ fn extract_channel_parameter(
             let value = inner.value()?;
             let s: syn::LitStr = value.parse()?;
             location = Some(s.value());
+        } else if inner.path.is_ident("extensions") {
+            parse_extensions_into(&inner, &mut extensions)?;
         }
         Ok(())
     })?;
@@ -477,6 +673,7 @@ fn extract_channel_parameter(
         enum_values,
         examples,
         location,
+        extensions,
     }))
 }
 
@@ -519,15 +716,20 @@ fn extract_mqtt_operation_bindings(
 
 /// Extract operation metadata from `#[asyncapi_operation(...)]` attribute
 fn extract_operation(attr: &Attribute) -> syn::Result<Option<OperationMeta>> {
+    let mut extensions = Vec::new();
     use syn::Token;
     use syn::punctuated::Punctuated;
 
     let mut name = None;
+    let mut tags = Vec::new();
     let mut action = None;
     let mut channel = None;
+    let mut title = None;
+    let mut summary = None;
     let mut description = None;
     let mut messages = Vec::new();
     let mut mqtt = None;
+    let mut reply = None;
 
     attr.parse_nested_meta(|nested| {
         if nested.path.is_ident("name") {
@@ -542,6 +744,14 @@ fn extract_operation(attr: &Attribute) -> syn::Result<Option<OperationMeta>> {
             let value = nested.value()?;
             let s: syn::LitStr = value.parse()?;
             channel = Some(s.value());
+        } else if nested.path.is_ident("title") {
+            let value = nested.value()?;
+            let s: syn::LitStr = value.parse()?;
+            title = Some(s.value());
+        } else if nested.path.is_ident("summary") {
+            let value = nested.value()?;
+            let s: syn::LitStr = value.parse()?;
+            summary = Some(s.value());
         } else if nested.path.is_ident("description") {
             let value = nested.value()?;
             let s: syn::LitStr = value.parse()?;
@@ -551,11 +761,20 @@ fn extract_operation(attr: &Attribute) -> syn::Result<Option<OperationMeta>> {
             let _ = nested.value()?; // Parse the equals sign and prepare for value parsing
             let content;
             syn::bracketed!(content in nested.input);
-            let types: Punctuated<Path, Token![,]> =
+            let types: Punctuated<syn::Type, Token![,]> =
                 content.parse_terminated(|stream| stream.parse(), Token![,])?;
-            messages = types.into_iter().collect();
+            messages = types
+                .into_iter()
+                .map(|ty| message_type_path(ty, "messages"))
+                .collect::<syn::Result<Vec<_>>>()?;
         } else if nested.path.is_ident("mqtt") {
             mqtt = extract_mqtt_operation_bindings(&nested)?;
+        } else if nested.path.is_ident("reply") {
+            reply = Some(extract_operation_reply(&nested)?);
+        } else if nested.path.is_ident("tags") {
+            tags = extract_tag_names(&nested)?;
+        } else if nested.path.is_ident("extensions") {
+            parse_extensions_into(&nested, &mut extensions)?;
         }
         Ok(())
     })?;
@@ -568,10 +787,103 @@ fn extract_operation(attr: &Attribute) -> syn::Result<Option<OperationMeta>> {
         name,
         action,
         channel,
+        title,
+        summary,
         description,
         messages,
         mqtt,
+        reply,
+        tags,
+        extensions,
     }))
+}
+
+/// Extract `reply(...)` from nested meta (called from within parse_nested_meta)
+///
+/// Mirrors the AsyncAPI 3.0 Operation Reply Object:
+/// `reply(channel = "...", address(location = "...", description = "..."), messages = [Type, ...])`
+fn extract_operation_reply(nested: &syn::meta::ParseNestedMeta) -> syn::Result<OperationReplyMeta> {
+    let mut extensions = Vec::new();
+    use syn::Token;
+    use syn::punctuated::Punctuated;
+
+    let mut channel = None;
+    let mut address = None;
+    let mut messages = Vec::new();
+
+    nested.parse_nested_meta(|inner| {
+        if inner.path.is_ident("channel") {
+            let value = inner.value()?;
+            let s: LitStr = value.parse()?;
+            channel = Some(s.value());
+        } else if inner.path.is_ident("address") {
+            address = Some(extract_reply_address(&inner)?);
+        } else if inner.path.is_ident("messages") {
+            let _ = inner.value()?;
+            let content;
+            syn::bracketed!(content in inner.input);
+            let types: Punctuated<syn::Type, Token![,]> =
+                content.parse_terminated(|stream| stream.parse(), Token![,])?;
+            messages = types
+                .into_iter()
+                .map(|ty| message_type_path(ty, "reply messages"))
+                .collect::<syn::Result<Vec<_>>>()?;
+        } else if inner.path.is_ident("extensions") {
+            parse_extensions_into(&inner, &mut extensions)?;
+        }
+        Ok(())
+    })?;
+
+    // The spec requires at least one of address or channel for a reply to mean
+    // anything; messages alone have nowhere to be sent.
+    if channel.is_none() && address.is_none() {
+        return Err(syn::Error::new(
+            nested.path.span(),
+            "`reply(...)` requires at least one of `channel = \"...\"` or `address(location = \"...\")`",
+        ));
+    }
+
+    Ok(OperationReplyMeta {
+        channel,
+        address,
+        messages,
+        extensions,
+    })
+}
+
+/// Extract `address(...)` from nested meta inside `reply(...)`
+fn extract_reply_address(nested: &syn::meta::ParseNestedMeta) -> syn::Result<ReplyAddressMeta> {
+    let mut extensions = Vec::new();
+    let mut location = None;
+    let mut description = None;
+
+    nested.parse_nested_meta(|inner| {
+        if inner.path.is_ident("location") {
+            let value = inner.value()?;
+            let s: LitStr = value.parse()?;
+            location = Some(s.value());
+        } else if inner.path.is_ident("description") {
+            let value = inner.value()?;
+            let s: LitStr = value.parse()?;
+            description = Some(s.value());
+        } else if inner.path.is_ident("extensions") {
+            parse_extensions_into(&inner, &mut extensions)?;
+        }
+        Ok(())
+    })?;
+
+    let Some(location) = location else {
+        return Err(syn::Error::new(
+            nested.path.span(),
+            "`address(...)` requires `location = \"...\"`, e.g. `location = \"$message.header#/replyTo\"`",
+        ));
+    };
+
+    Ok(ReplyAddressMeta {
+        location,
+        description,
+        extensions,
+    })
 }
 
 #[cfg(test)]
@@ -708,6 +1020,203 @@ mod tests {
         assert_eq!(meta.operations[0].name, "sendMessage");
         assert_eq!(meta.operations[0].action, "send");
         assert_eq!(meta.operations[0].channel, "chat");
+    }
+
+    #[test]
+    fn test_operation_messages_accepts_qualified_paths() {
+        let attrs: Vec<Attribute> = vec![parse_quote! {
+            #[asyncapi_operation(
+                name = "sendMessage",
+                action = "send",
+                channel = "chat",
+                messages = [Plain, crate::msgs::Nested]
+            )]
+        }];
+
+        let meta = extract_asyncapi_spec_meta(&attrs).unwrap();
+        let messages = &meta.operations[0].messages;
+        assert_eq!(messages.len(), 2);
+        assert_eq!(
+            quote!(#(#messages),*).to_string(),
+            "Plain , crate :: msgs :: Nested"
+        );
+    }
+
+    #[test]
+    fn test_extract_operation_reply() {
+        let attrs: Vec<Attribute> = vec![parse_quote! {
+            #[asyncapi_operation(
+                name = "askQuestion",
+                action = "send",
+                channel = "ask",
+                reply(
+                    channel = "answers",
+                    address(location = "$message.header#/replyTo", description = "Where to answer"),
+                    messages = [AnswerMsg]
+                )
+            )]
+        }];
+
+        let meta = extract_asyncapi_spec_meta(&attrs).unwrap();
+        let reply = meta.operations[0].reply.clone().unwrap();
+
+        assert_eq!(reply.channel.as_deref(), Some("answers"));
+        let address = reply.address.unwrap();
+        assert_eq!(address.location, "$message.header#/replyTo");
+        assert_eq!(address.description.as_deref(), Some("Where to answer"));
+        assert_eq!(reply.messages.len(), 1);
+    }
+
+    #[test]
+    fn test_reply_requires_channel_or_address() {
+        let attrs: Vec<Attribute> = vec![parse_quote! {
+            #[asyncapi_operation(
+                name = "askQuestion",
+                action = "send",
+                channel = "ask",
+                reply(messages = [AnswerMsg])
+            )]
+        }];
+
+        let err = extract_asyncapi_spec_meta(&attrs).unwrap_err();
+        assert!(
+            err.to_string().contains("requires at least one of"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_reply_address_requires_location() {
+        let attrs: Vec<Attribute> = vec![parse_quote! {
+            #[asyncapi_operation(
+                name = "askQuestion",
+                action = "send",
+                channel = "ask",
+                reply(address(description = "no location given"))
+            )]
+        }];
+
+        let err = extract_asyncapi_spec_meta(&attrs).unwrap_err();
+        assert!(err.to_string().contains("requires `location"), "got: {err}");
+    }
+
+    #[test]
+    fn test_reply_messages_reject_generic_types() {
+        let attrs: Vec<Attribute> = vec![parse_quote! {
+            #[asyncapi_operation(
+                name = "askQuestion",
+                action = "send",
+                channel = "ask",
+                reply(channel = "answers", messages = [Option<AnswerMsg>])
+            )]
+        }];
+
+        let err = extract_asyncapi_spec_meta(&attrs).unwrap_err();
+        assert!(
+            err.to_string().contains("does not support generic types"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_operation_messages_rejects_generic_types() {
+        // #23: a generic type used to fail as "comparison operators cannot be
+        // chained" plus "proc-macro derive produced unparsable tokens".
+        let attrs: Vec<Attribute> = vec![parse_quote! {
+            #[asyncapi_operation(
+                name = "sendMessage",
+                action = "send",
+                channel = "chat",
+                messages = [Option<Msg>]
+            )]
+        }];
+
+        let err = extract_asyncapi_spec_meta(&attrs).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("does not support generic types"), "got: {msg}");
+        assert!(
+            msg.contains("Option"),
+            "error should name the type; got: {msg}"
+        );
+    }
+
+    #[test]
+    fn test_asyncapi_messages_rejects_generic_types() {
+        let attrs: Vec<Attribute> = vec![parse_quote! {
+            #[asyncapi_messages(Vec<Msg>)]
+        }];
+
+        let err = extract_asyncapi_spec_meta(&attrs).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("does not support generic types"), "got: {msg}");
+        assert!(
+            msg.contains("Vec"),
+            "error should name the type; got: {msg}"
+        );
+    }
+
+    #[test]
+    fn test_operation_messages_rejects_non_path_types() {
+        let attrs: Vec<Attribute> = vec![parse_quote! {
+            #[asyncapi_operation(
+                name = "sendMessage",
+                action = "send",
+                channel = "chat",
+                messages = [&'static str]
+            )]
+        }];
+
+        let err = extract_asyncapi_spec_meta(&attrs).unwrap_err();
+        assert!(
+            err.to_string().contains("expects a type path"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_extract_tag_definitions_and_references() {
+        let attrs: Vec<Attribute> = vec![
+            parse_quote! { #[asyncapi(title = "T", version = "1.0.0", tags = ["public"])] },
+            parse_quote! { #[asyncapi_tag(name = "public", description = "Public surface")] },
+            parse_quote! { #[asyncapi_tag(name = "chat")] },
+            parse_quote! { #[asyncapi_channel(name = "chat", address = "/chat", tags = ["chat"])] },
+            parse_quote! {
+                #[asyncapi_operation(
+                    name = "send",
+                    action = "send",
+                    channel = "chat",
+                    tags = ["chat", "public"]
+                )]
+            },
+        ];
+
+        let meta = extract_asyncapi_spec_meta(&attrs).unwrap();
+
+        assert_eq!(meta.tag_defs.len(), 2);
+        assert_eq!(meta.tag_defs[0].name, "public");
+        assert_eq!(
+            meta.tag_defs[0].description.as_deref(),
+            Some("Public surface")
+        );
+        assert_eq!(meta.tag_defs[1].name, "chat");
+        assert!(meta.tag_defs[1].description.is_none());
+
+        assert_eq!(meta.tags, vec!["public".to_string()]);
+        assert_eq!(meta.channels[0].tags, vec!["chat".to_string()]);
+        assert_eq!(
+            meta.operations[0].tags,
+            vec!["chat".to_string(), "public".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_tag_definition_requires_name() {
+        let attrs: Vec<Attribute> = vec![parse_quote! {
+            #[asyncapi_tag(description = "no name given")]
+        }];
+
+        let err = extract_asyncapi_spec_meta(&attrs).unwrap_err();
+        assert!(err.to_string().contains("requires `name"), "got: {err}");
     }
 
     #[test]

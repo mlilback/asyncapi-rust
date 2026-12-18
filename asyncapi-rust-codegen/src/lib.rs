@@ -102,6 +102,8 @@
 //! - `title = "..."` - Human-readable title (defaults to message name)
 //! - `content_type = "..."` - Content type (defaults to "application/json")
 //! - `triggers_binary` - Flag for binary messages (sets content_type to "application/octet-stream")
+//! - `tags = ["a", "b"]` - Tag names declared with `#[asyncapi_tag(...)]` on the API struct
+//! - `extensions("x-..." = value, ...)` - Specification extensions (optional; see below)
 //!
 //! ### `#[asyncapi(...)]` on API specs
 //!
@@ -110,6 +112,22 @@
 //! - `title = "..."` - API title (required)
 //! - `version = "..."` - API version (required)
 //! - `description = "..."` - API description (optional)
+//! - `tags = ["a", "b"]` - Tag names to attach to `info`
+//! - `extensions("x-..." = value, ...)` - Specification extensions on the document root
+//! - `info_extensions("x-..." = value, ...)` - Specification extensions on `info`
+//!
+//! ### `#[asyncapi_tag(...)]`
+//!
+//! Declare a reusable tag; each becomes one entry in `components.tags`:
+//!
+//! - `name = "..."` - Tag name (required)
+//! - `description = "..."` - Tag description (optional)
+//! - `extensions("x-..." = value, ...)` - Specification extensions (optional; see below)
+//!
+//! Tags are referenced by name from `#[asyncapi(...)]`, `#[asyncapi_server(...)]`,
+//! `#[asyncapi_channel(...)]`, `#[asyncapi_operation(...)]`, and message-level
+//! `#[asyncapi(...)]` via `tags = [...]`. Referencing a name that was never declared
+//! is a compile error.
 //!
 //! ### `#[asyncapi_server(...)]`
 //!
@@ -119,6 +137,8 @@
 //! - `host = "..."` - Server host/URL (required)
 //! - `protocol = "..."` - Protocol (e.g., "wss", "ws", "grpc") (required)
 //! - `description = "..."` - Server description (optional)
+//! - `tags = ["a", "b"]` - Tag names for this server (optional)
+//! - `extensions("x-..." = value, ...)` - Specification extensions (optional; see below)
 //!
 //! ### `#[asyncapi_channel(...)]`
 //!
@@ -126,6 +146,11 @@
 //!
 //! - `name = "..."` - Channel identifier (required)
 //! - `address = "..."` - Channel path/address (optional)
+//! - `title = "..."` - Channel title (optional)
+//! - `summary = "..."` - Channel summary (optional)
+//! - `description = "..."` - Channel description (optional)
+//! - `tags = ["a", "b"]` - Tag names for this channel (optional)
+//! - `extensions("x-..." = value, ...)` - Specification extensions (optional; see below)
 //!
 //! ### `#[asyncapi_operation(...)]`
 //!
@@ -134,12 +159,67 @@
 //! - `name = "..."` - Operation identifier (required)
 //! - `action = "send"|"receive"` - Operation type (required)
 //! - `channel = "..."` - Channel reference (required)
+//! - `title = "..."` - Operation title (optional)
+//! - `summary = "..."` - Operation summary (optional)
+//! - `description = "..."` - Operation description (optional)
 //! - `messages = [Type1, Type2, ...]` - Message types available for this operation (optional)
+//! - `reply(...)` - Reply information for request/reply operations (optional)
+//! - `tags = ["a", "b"]` - Tag names for this operation (optional)
+//! - `extensions("x-..." = value, ...)` - Specification extensions (optional; see below)
+//!
+//! ### `reply(...)` inside `#[asyncapi_operation(...)]`
+//!
+//! Describes where a reply to the operation is expected:
+//!
+//! - `channel = "..."` - Channel the reply is sent to; must be a declared channel
+//! - `address(location = "...", description = "...")` - Runtime expression for the
+//!   reply destination, e.g. `location = "$message.header#/replyTo"`
+//! - `messages = [Type1, ...]` - Message types the reply may carry (requires `channel`)
+//!
+//! At least one of `channel` or `address` is required. Reply messages are added to
+//! the reply channel and to `components`, so the emitted
+//! `#/channels/{channel}/messages/{message}` references resolve.
+//!
+//! ```ignore
+//! #[asyncapi_operation(
+//!     name = "askQuestion",
+//!     action = "send",
+//!     channel = "ask",
+//!     messages = [Question],
+//!     reply(
+//!         channel = "answers",
+//!         address(location = "$message.header#/replyTo"),
+//!         messages = [Answer]
+//!     )
+//! )]
+//! ```
 //!
 //! When the `messages` parameter is specified on operations, those messages are automatically
 //! added to the channel that the operation references. Operation messages reference the channel's
 //! messages (e.g., `#/channels/{channel}/messages/{message}`), while channel messages reference
 //! the components section (e.g., `#/components/messages/{message}`), following AsyncAPI 3.0 spec.
+//!
+//! ### `extensions(...)`: specification extensions
+//!
+//! Every attribute above, and the nested `variable(...)`, `parameter(...)`,
+//! `reply(...)` and `address(...)`, accepts `extensions(...)` to add `x-` fields to
+//! the object it generates. Keys must start with `x-`. Each value goes to
+//! `serde_json::json!`, so it can be any JSON value written inline or a Rust
+//! expression:
+//!
+//! ```ignore
+//! const MAX_ROOMS: u32 = 50;
+//!
+//! #[asyncapi_channel(
+//!     name = "chat",
+//!     address = "/ws/chat",
+//!     extensions(
+//!         "x-owner" = "chat-team",
+//!         "x-limits" = { "rooms": MAX_ROOMS, "burst": [1, 2] },
+//!         "x-internal" = true
+//!     )
+//! )]
+//! ```
 //!
 //! ## Integration with serde
 //!
@@ -187,11 +267,15 @@ use syn::{Data, DeriveInput, parse_macro_input};
 
 mod asyncapi_attrs;
 mod asyncapi_spec_attrs;
+mod extensions;
 mod serde_attrs;
 
 use asyncapi_attrs::extract_asyncapi_meta;
 use asyncapi_spec_attrs::extract_asyncapi_spec_meta;
-use serde_attrs::{extract_serde_rename, extract_serde_tag};
+use extensions::extensions_tokens;
+use serde_attrs::{
+    apply_rename_all, extract_serde_rename, extract_serde_rename_all, extract_serde_tag,
+};
 
 /// Derive macro for generating AsyncAPI message metadata
 ///
@@ -216,6 +300,7 @@ pub fn derive_to_asyncapi_message(input: TokenStream) -> TokenStream {
 
     // Extract serde tag attribute from enum
     let tag_field = extract_serde_tag(&input.attrs);
+    let rename_all = extract_serde_rename_all(&input.attrs);
 
     // Struct to hold message metadata
     struct MessageMeta {
@@ -232,6 +317,8 @@ pub fn derive_to_asyncapi_message(input: TokenStream) -> TokenStream {
         content_type: Option<String>,
         triggers_binary: bool,
         mqtt: Option<crate::asyncapi_attrs::MqttMessageBindingsMeta>,
+        tags: Vec<String>,
+        extensions: Vec<crate::extensions::ExtensionMeta>,
     }
 
     // Parse enum variants or struct
@@ -243,8 +330,14 @@ pub fn derive_to_asyncapi_message(input: TokenStream) -> TokenStream {
                 let variant_name = &variant.ident;
                 let variant_ident_str = variant_name.to_string();
 
-                // Wire discriminant: serde rename if present (even if empty), else variant ident.
+                // Wire discriminant: serde rename if present (even if empty), else the
+                // container's rename_all rule applied to the variant ident, else the ident.
                 let discriminant = extract_serde_rename(&variant.attrs)
+                    .or_else(|| {
+                        rename_all
+                            .as_deref()
+                            .and_then(|rule| apply_rename_all(rule, &variant_ident_str))
+                    })
                     .unwrap_or_else(|| variant_ident_str.clone());
 
                 // Extract asyncapi metadata
@@ -270,6 +363,8 @@ pub fn derive_to_asyncapi_message(input: TokenStream) -> TokenStream {
                     content_type: asyncapi_meta.content_type,
                     triggers_binary: asyncapi_meta.triggers_binary,
                     mqtt: asyncapi_meta.mqtt,
+                    tags: asyncapi_meta.tags,
+                    extensions: asyncapi_meta.extensions,
                 });
             }
 
@@ -296,6 +391,8 @@ pub fn derive_to_asyncapi_message(input: TokenStream) -> TokenStream {
                 content_type: asyncapi_meta.content_type,
                 triggers_binary: asyncapi_meta.triggers_binary,
                 mqtt: asyncapi_meta.mqtt,
+                tags: asyncapi_meta.tags,
+                extensions: asyncapi_meta.extensions,
             }]
         }
         Data::Union(_) => {
@@ -343,6 +440,26 @@ pub fn derive_to_asyncapi_message(input: TokenStream) -> TokenStream {
             quote! { Some("application/json".to_string()) }
         }
     });
+
+    // Message tags reference `components.tags` by name. This derive can't see
+    // the API struct's `#[asyncapi_tag(...)]` declarations, so the names are
+    // emitted as-is; the `AsyncApi` derive is where declaration is enforced.
+    let message_tags = messages.iter().map(|m| {
+        if m.tags.is_empty() {
+            quote! { None }
+        } else {
+            let names = &m.tags;
+            quote! {
+                Some(vec![#(
+                    asyncapi_rust::TagRef::Reference {
+                        reference: format!("#/components/tags/{}", #names),
+                    }
+                ),*])
+            }
+        }
+    });
+
+    let message_extensions = messages.iter().map(|m| extensions_tokens(&m.extensions));
 
     let message_mqtt_bindings = messages.iter().map(|m| {
         if let Some(ref mqtt) = m.mqtt {
@@ -562,6 +679,10 @@ pub fn derive_to_asyncapi_message(input: TokenStream) -> TokenStream {
                     let descriptions: &[Option<String>] = &[#(#message_descriptions),*];
                     let content_types: &[Option<String>] = &[#(#message_content_types),*];
                     let bindings: &[Option<asyncapi_rust::MessageBindings>] = &[#(#message_mqtt_bindings),*];
+                    let tags: &[Option<Vec<asyncapi_rust::TagRef>>] = &[#(#message_tags),*];
+                    let mut extensions: Vec<
+                        asyncapi_rust::indexmap::IndexMap<String, asyncapi_rust::serde_json::Value>,
+                    > = vec![#(#message_extensions),*];
 
                     let mut messages = Vec::with_capacity(names.len());
                     for i in 0..names.len() {
@@ -586,7 +707,9 @@ pub fn derive_to_asyncapi_message(input: TokenStream) -> TokenStream {
                             description: descriptions[i].clone(),
                             content_type: content_types[i].clone(),
                             payload,
-                            bindings: bindings[i].clone()
+                            bindings: bindings[i].clone(),
+                            tags: tags[i].clone(),
+                            extensions: std::mem::take(&mut extensions[i]),
                         });
                     }
                     messages
@@ -620,7 +743,8 @@ pub fn derive_to_asyncapi_message(input: TokenStream) -> TokenStream {
         asyncapi_server,
         asyncapi_channel,
         asyncapi_operation,
-        asyncapi_messages
+        asyncapi_messages,
+        asyncapi_tag
     )
 )]
 pub fn derive_asyncapi(input: TokenStream) -> TokenStream {
@@ -662,6 +786,47 @@ pub fn derive_asyncapi(input: TokenStream) -> TokenStream {
         quote! { Some(#desc.to_string()) }
     } else {
         quote! { None }
+    };
+
+    // Tag references are validated against the `#[asyncapi_tag(...)]`
+    // declarations, so a typo is a compile error rather than a `$ref` into a
+    // components section that never gains the entry.
+    let declared_tags: Vec<&str> = spec_meta
+        .tag_defs
+        .iter()
+        .map(|tag| tag.name.as_str())
+        .collect();
+
+    let tag_refs = |names: &[String], site: &str| -> Result<proc_macro2::TokenStream, syn::Error> {
+        if names.is_empty() {
+            return Ok(quote! { None });
+        }
+        let entries = names
+            .iter()
+            .map(|name| {
+                if !declared_tags.contains(&name.as_str()) {
+                    return Err(syn::Error::new(
+                        proc_macro2::Span::call_site(),
+                        format!(
+                            "unknown tag \"{name}\" on {site}; declare it with \
+                             #[asyncapi_tag(name = \"{name}\", ...)]"
+                        ),
+                    ));
+                }
+                Ok(quote! {
+                    asyncapi_rust::TagRef::Reference {
+                        reference: format!("#/components/tags/{}", #name),
+                    }
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(quote! { Some(vec![#(#entries),*]) })
+    };
+
+    let info_tags = match tag_refs(&spec_meta.tags, "the API") {
+        Ok(tokens) => tokens,
+        Err(err) => return err.to_compile_error().into(),
     };
 
     // Generate servers
@@ -712,6 +877,8 @@ pub fn derive_asyncapi(input: TokenStream) -> TokenStream {
                         quote! { Some(vec![#(#examples.to_string()),*]) }
                     };
 
+                    let var_extensions = extensions_tokens(&var.extensions);
+
                     quote! {
                         server_variables.insert(
                             #var_name.to_string(),
@@ -720,6 +887,7 @@ pub fn derive_asyncapi(input: TokenStream) -> TokenStream {
                                 default: #var_default,
                                 enum_values: #var_enum,
                                 examples: #var_examples,
+                                extensions: #var_extensions,
                             }
                         );
                     }
@@ -840,6 +1008,13 @@ pub fn derive_asyncapi(input: TokenStream) -> TokenStream {
                 quote! { None }
             };
 
+            let server_tags = match tag_refs(&server.tags, &format!("server '{}'", name)) {
+                Ok(tokens) => tokens,
+                Err(err) => return err.to_compile_error(),
+            };
+
+            let server_extensions = extensions_tokens(&server.extensions);
+
             quote! {
                 servers.insert(
                     #name.to_string(),
@@ -849,7 +1024,9 @@ pub fn derive_asyncapi(input: TokenStream) -> TokenStream {
                         pathname: #pathname,
                         description: #desc,
                         variables: #variables,
-                        bindings: #bindings
+                        bindings: #bindings,
+                        tags: #server_tags,
+                        extensions: #server_extensions,
                     }
                 );
             }
@@ -875,6 +1052,10 @@ pub fn derive_asyncapi(input: TokenStream) -> TokenStream {
             } else {
                 quote! { None }
             };
+            let title = optional_string(&channel.title);
+            let summary = optional_string(&channel.summary);
+            let description = optional_string(&channel.description);
+            let channel_extensions = extensions_tokens(&channel.extensions);
 
             // Generate channel parameters
             let parameters = if channel.parameters.is_empty() {
@@ -910,6 +1091,8 @@ pub fn derive_asyncapi(input: TokenStream) -> TokenStream {
                         quote! { None }
                     };
 
+                    let param_extensions = extensions_tokens(&param.extensions);
+
                     quote! {
                         channel_parameters.insert(
                             #param_name.to_string(),
@@ -919,6 +1102,7 @@ pub fn derive_asyncapi(input: TokenStream) -> TokenStream {
                                 enum_values: #param_enum,
                                 examples: #param_examples,
                                 location: #param_location,
+                                extensions: #param_extensions,
                             }
                         );
                     }
@@ -933,24 +1117,35 @@ pub fn derive_asyncapi(input: TokenStream) -> TokenStream {
                 }
             };
 
-            // Collect messages from all operations that reference this channel
+            // Collect messages from all operations that reference this channel,
+            // either as their own channel or as the channel a reply is sent to.
+            // Reply messages must live on the reply channel for the
+            // `#/channels/{c}/messages/{m}` refs the reply emits to resolve.
             let channel_name_str = name.as_str();
-            let operations_for_channel: Vec<_> = spec_meta
+            let message_types_for_channel: Vec<&syn::Path> = spec_meta
                 .operations
                 .iter()
-                .filter(|op| op.channel == channel_name_str)
+                .flat_map(|op| {
+                    let own = (op.channel == channel_name_str)
+                        .then(|| op.messages.iter())
+                        .into_iter()
+                        .flatten();
+                    let replied = op
+                        .reply
+                        .as_ref()
+                        .filter(|reply| reply.channel.as_deref() == Some(channel_name_str))
+                        .map(|reply| reply.messages.iter())
+                        .into_iter()
+                        .flatten();
+                    own.chain(replied)
+                })
                 .collect();
 
-            let messages_field = if operations_for_channel.is_empty()
-                || operations_for_channel
-                    .iter()
-                    .all(|op| op.messages.is_empty())
-            {
+            let messages_field = if message_types_for_channel.is_empty() {
                 quote! { None }
             } else {
-                let message_calls: Vec<_> = operations_for_channel
+                let message_calls: Vec<_> = message_types_for_channel
                     .iter()
-                    .flat_map(|op| &op.messages) // Deduplicate
                     .map(|type_name| {
                         quote! {
                             // Call asyncapi_message_names() for this type and add references
@@ -975,13 +1170,23 @@ pub fn derive_asyncapi(input: TokenStream) -> TokenStream {
                 }
             };
 
+            let channel_tags = match tag_refs(&channel.tags, &format!("channel '{}'", name)) {
+                Ok(tokens) => tokens,
+                Err(err) => return err.to_compile_error(),
+            };
+
             quote! {
                 channels.insert(
                     #name.to_string(),
                     asyncapi_rust::Channel {
                         address: #address,
+                        title: #title,
+                        summary: #summary,
+                        description: #description,
                         messages: #messages_field,
                         parameters: #parameters,
+                        tags: #channel_tags,
+                        extensions: #channel_extensions,
                     }
                 );
             }
@@ -1020,6 +1225,129 @@ pub fn derive_asyncapi(input: TokenStream) -> TokenStream {
                 )
                 .to_compile_error();
             }
+
+            let title = optional_string(&operation.title);
+            let summary = optional_string(&operation.summary);
+            let description = optional_string(&operation.description);
+            let operation_extensions = extensions_tokens(&operation.extensions);
+
+            let operation_tags = match tag_refs(&operation.tags, &format!("operation '{}'", name)) {
+                Ok(tokens) => tokens,
+                Err(err) => return err.to_compile_error(),
+            };
+
+            // Validate that a reply channel, when given, is also declared
+            if let Some(reply_channel) = operation.reply.as_ref().and_then(|r| r.channel.as_ref())
+                && !spec_meta
+                    .channels
+                    .iter()
+                    .any(|channel| channel.name == *reply_channel)
+            {
+                return syn::Error::new_spanned(
+                    reply_channel,
+                    format!(
+                        "Operation '{}' replies to unknown channel '{}'",
+                        name, reply_channel
+                    ),
+                )
+                .to_compile_error();
+            }
+
+            // Reply messages are referenced from the reply channel, so a reply
+            // that lists messages needs a channel to hang them on.
+            if let Some(reply) = &operation.reply
+                && !reply.messages.is_empty()
+                && reply.channel.is_none()
+            {
+                return syn::Error::new_spanned(
+                    name,
+                    format!(
+                        "Operation '{}' declares reply messages but no reply `channel = \"...\"`; \
+                         reply messages are referenced from the reply channel",
+                        name
+                    ),
+                )
+                .to_compile_error();
+            }
+
+            let reply_field = if let Some(reply) = &operation.reply {
+                let reply_extensions = extensions_tokens(&reply.extensions);
+                let reply_address = if let Some(address) = &reply.address {
+                    let location = &address.location;
+                    let address_extensions = extensions_tokens(&address.extensions);
+                    let addr_desc = if let Some(d) = &address.description {
+                        quote! { Some(#d.to_string()) }
+                    } else {
+                        quote! { None }
+                    };
+                    quote! {
+                        Some(asyncapi_rust::OperationReplyAddress {
+                            location: #location.to_string(),
+                            description: #addr_desc,
+                            extensions: #address_extensions,
+                        })
+                    }
+                } else {
+                    quote! { None }
+                };
+
+                let reply_channel_field = if let Some(c) = &reply.channel {
+                    quote! {
+                        Some(asyncapi_rust::ChannelRef {
+                            reference: format!("#/channels/{}", #c),
+                        })
+                    }
+                } else {
+                    quote! { None }
+                };
+
+                let reply_messages_field = if reply.messages.is_empty() {
+                    quote! { None }
+                } else {
+                    // Safe to unwrap: the check above rejects reply messages
+                    // without a reply channel.
+                    let reply_channel = reply.channel.as_ref().unwrap();
+                    let message_calls = reply.messages.iter().map(|type_name| {
+                        quote! {
+                            for msg_name in #type_name::asyncapi_message_names() {
+                                reply_message_refs
+                                    .entry(msg_name.to_string())
+                                    .or_insert_with(|| {
+                                        asyncapi_rust::MessageRef::Reference {
+                                            reference: format!(
+                                                "#/channels/{}/messages/{}",
+                                                #reply_channel,
+                                                msg_name
+                                            ),
+                                        }
+                                    });
+                            }
+                        }
+                    });
+
+                    quote! {
+                        {
+                            let mut reply_message_refs =
+                                asyncapi_rust::indexmap::IndexMap::new();
+
+                            #(#message_calls)*
+
+                            Some(reply_message_refs.into_values().collect())
+                        }
+                    }
+                };
+
+                quote! {
+                    Some(asyncapi_rust::OperationReply {
+                        address: #reply_address,
+                        channel: #reply_channel_field,
+                        messages: #reply_messages_field,
+                        extensions: #reply_extensions,
+                    })
+                }
+            } else {
+                quote! { None }
+            };
 
             // Convert action string to OperationAction enum
             let action_enum = if action == "send" {
@@ -1137,8 +1465,14 @@ pub fn derive_asyncapi(input: TokenStream) -> TokenStream {
                         channel: asyncapi_rust::ChannelRef {
                             reference: format!("#/channels/{}", #channel_ref),
                         },
+                        title: #title,
+                        summary: #summary,
+                        description: #description,
                         messages: #messages_field,
-                        bindings: #bindings
+                        bindings: #bindings,
+                        reply: #reply_field,
+                        tags: #operation_tags,
+                        extensions: #operation_extensions,
                     }
                 );
             }
@@ -1156,18 +1490,68 @@ pub fn derive_asyncapi(input: TokenStream) -> TokenStream {
     // Generate components with messages and hoisted shared schemas
     let mut all_message_types = spec_meta.message_types.clone();
 
-    for type_name in spec_meta
-        .operations
-        .iter()
-        .flat_map(|operation| operation.messages.iter())
-    {
+    for type_name in spec_meta.operations.iter().flat_map(|operation| {
+        operation.messages.iter().chain(
+            operation
+                .reply
+                .iter()
+                .flat_map(|reply| reply.messages.iter()),
+        )
+    }) {
         if !all_message_types.contains(type_name) {
             all_message_types.push(type_name.clone());
         }
     }
 
-    let components_code = if all_message_types.is_empty() {
+    // Declared tags become components.tags entries, in declaration order.
+    let tag_entries: Vec<_> = spec_meta
+        .tag_defs
+        .iter()
+        .map(|tag| {
+            let tag_name = &tag.name;
+            let tag_description = if let Some(d) = &tag.description {
+                quote! { Some(#d.to_string()) }
+            } else {
+                quote! { None }
+            };
+            let tag_extensions = extensions_tokens(&tag.extensions);
+            quote! {
+                tags.insert(
+                    #tag_name.to_string(),
+                    asyncapi_rust::Tag {
+                        name: #tag_name.to_string(),
+                        description: #tag_description,
+                        extensions: #tag_extensions,
+                    },
+                );
+            }
+        })
+        .collect();
+
+    let tags_code = if tag_entries.is_empty() {
         quote! { None }
+    } else {
+        quote! {
+            {
+                let mut tags = asyncapi_rust::indexmap::IndexMap::new();
+                #(#tag_entries)*
+                Some(tags)
+            }
+        }
+    };
+
+    let components_code = if all_message_types.is_empty() && tag_entries.is_empty() {
+        quote! { None }
+    } else if all_message_types.is_empty() {
+        // Tags only: no message types to walk.
+        quote! {
+            Some(asyncapi_rust::Components {
+                messages: None,
+                schemas: None,
+                tags: #tags_code,
+                extensions: asyncapi_rust::indexmap::IndexMap::new(),
+            })
+        }
     } else {
         let type_calls = all_message_types.iter().map(|type_name| {
             quote! {
@@ -1199,10 +1583,15 @@ pub fn derive_asyncapi(input: TokenStream) -> TokenStream {
                 Some(asyncapi_rust::Components {
                     messages: if messages.is_empty() { None } else { Some(messages) },
                     schemas: if schemas.is_empty() { None } else { Some(schemas) },
+                    tags: #tags_code,
+                    extensions: asyncapi_rust::indexmap::IndexMap::new(),
                 })
             }
         }
     };
+
+    let root_extensions = extensions_tokens(&spec_meta.extensions);
+    let info_extensions = extensions_tokens(&spec_meta.info_extensions);
 
     let expanded = quote! {
         impl #name {
@@ -1217,17 +1606,28 @@ pub fn derive_asyncapi(input: TokenStream) -> TokenStream {
                         title: #title.to_string(),
                         version: #version.to_string(),
                         description: #description,
+                        tags: #info_tags,
+                        extensions: #info_extensions,
                     },
                     servers: #servers_code,
                     channels: #channels_code,
                     operations: #operations_code,
                     components: #components_code,
+                    extensions: #root_extensions,
                 }
             }
         }
     };
 
     TokenStream::from(expanded)
+}
+
+/// `Some("...".to_string())` for a set attribute, `None` otherwise.
+fn optional_string(value: &Option<String>) -> proc_macro2::TokenStream {
+    match value {
+        Some(s) => quote! { Some(#s.to_string()) },
+        None => quote! { None },
+    }
 }
 
 #[cfg(test)]

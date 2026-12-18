@@ -113,10 +113,10 @@ fn main() {
     if let Some(operations) = &spec.operations {
         println!("   Operations: {}", operations.len());
     }
-    if let Some(components) = &spec.components {
-        if let Some(msgs) = &components.messages {
-            println!("   Messages: {}", msgs.len());
-        }
+    if let Some(components) = &spec.components
+        && let Some(msgs) = &components.messages
+    {
+        println!("   Messages: {}", msgs.len());
     }
 }
 
@@ -133,6 +133,7 @@ fn build_asyncapi_spec(messages: Vec<Message>) -> AsyncApiSpec {
             description: Some("Production WebSocket server".to_string()),
             variables: None,
             bindings: None,
+            ..Default::default()
         },
     );
 
@@ -144,6 +145,8 @@ fn build_asyncapi_spec(messages: Vec<Message>) -> AsyncApiSpec {
             address: Some("/ws/chat".to_string()),
             messages: None, // Messages defined in components
             parameters: None,
+            description: Some("Main chat channel".to_string()),
+            ..Default::default()
         },
     );
 
@@ -170,6 +173,7 @@ fn build_asyncapi_spec(messages: Vec<Message>) -> AsyncApiSpec {
                     .collect(),
             ),
             bindings: None,
+            ..Default::default()
         },
     );
 
@@ -193,6 +197,7 @@ fn build_asyncapi_spec(messages: Vec<Message>) -> AsyncApiSpec {
                     .collect(),
             ),
             bindings: None,
+            ..Default::default()
         },
     );
 
@@ -207,6 +212,7 @@ fn build_asyncapi_spec(messages: Vec<Message>) -> AsyncApiSpec {
     let components = Components {
         messages: Some(component_messages),
         schemas: None,
+        ..Default::default()
     };
 
     // Build the complete spec
@@ -219,10 +225,12 @@ fn build_asyncapi_spec(messages: Vec<Message>) -> AsyncApiSpec {
                 "Real-time chat application using WebSocket for bidirectional communication"
                     .to_string(),
             ),
+            ..Default::default()
         },
         servers: Some(servers),
         channels: Some(channels),
         operations: Some(operations),
         components: Some(components),
+        ..Default::default()
     }
 }

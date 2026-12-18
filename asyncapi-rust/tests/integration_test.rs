@@ -204,6 +204,50 @@ fn test_per_variant_schema_non_type_tag() {
     assert!(cl_json.pointer("/properties/project_id").is_none());
 }
 
+// Variants named only through the container's `rename_all` still get per-variant schemas
+#[test]
+fn test_per_variant_schema_rename_all() {
+    #[derive(Serialize, Deserialize, JsonSchema, ToAsyncApiMessage)]
+    #[serde(tag = "action", rename_all = "snake_case")]
+    pub enum Command {
+        NextTrack { target: String },
+        SetVolume { target: String, volume: f32 },
+    }
+
+    // Same enum with the keys in the other order
+    #[derive(Serialize, Deserialize, JsonSchema, ToAsyncApiMessage)]
+    #[serde(rename_all = "snake_case", tag = "action")]
+    pub enum CommandReordered {
+        NextTrack { target: String },
+        SetVolume { target: String, volume: f32 },
+    }
+
+    assert_per_variant(Command::asyncapi_messages());
+    assert_per_variant(CommandReordered::asyncapi_messages());
+}
+
+fn assert_per_variant(messages: Vec<asyncapi_rust::Message>) {
+    assert_eq!(messages.len(), 2);
+
+    let next_track = serde_json::to_value(&messages[0].payload).unwrap();
+    let set_volume = serde_json::to_value(&messages[1].payload).unwrap();
+
+    assert!(next_track.get("oneOf").is_none());
+    assert!(set_volume.get("oneOf").is_none());
+    assert_eq!(
+        next_track
+            .pointer("/properties/action/const")
+            .and_then(|v| v.as_str()),
+        Some("next_track")
+    );
+    assert_eq!(
+        set_volume
+            .pointer("/properties/action/const")
+            .and_then(|v| v.as_str()),
+        Some("set_volume")
+    );
+}
+
 #[test]
 fn test_asyncapi_attributes() {
     let messages = DocumentedMessage::asyncapi_messages();
@@ -610,10 +654,10 @@ fn test_shared_defs_hoisted_to_components_schemas() {
         let mut bad = Vec::new();
         match v {
             serde_json::Value::Object(map) => {
-                if let Some(r) = map.get("$ref").and_then(|r| r.as_str()) {
-                    if r.starts_with("#/$defs/") {
-                        bad.push(r.to_string());
-                    }
+                if let Some(r) = map.get("$ref").and_then(|r| r.as_str())
+                    && r.starts_with("#/$defs/")
+                {
+                    bad.push(r.to_string());
                 }
                 for val in map.values() {
                     bad.extend(find_bad_refs(val));
@@ -1105,4 +1149,514 @@ fn test_adjacently_tagged_enum() {
         data_str.contains("data"),
         "discriminant 'data' must appear in Data payload schema"
     );
+}
+
+#[test]
+fn test_channel_and_operation_descriptions_are_emitted() {
+    // Regression from #24: `description` on #[asyncapi_channel] and
+    // #[asyncapi_operation] was parsed into the meta structs and then dropped,
+    // because neither model carried a description field.
+    #[derive(Serialize, Deserialize, JsonSchema, ToAsyncApiMessage)]
+    #[serde(tag = "type")]
+    pub enum DescMsg {
+        Echo { text: String },
+    }
+
+    #[derive(AsyncApi)]
+    #[asyncapi(title = "Desc API", version = "1.0.0")]
+    #[asyncapi_channel(name = "chat", address = "/chat", description = "The chat channel")]
+    #[asyncapi_operation(
+        name = "sendChat",
+        action = "send",
+        channel = "chat",
+        description = "Send a chat message",
+        messages = [DescMsg]
+    )]
+    pub struct DescApi;
+
+    let spec = DescApi::asyncapi_spec();
+
+    let channel = spec.channels.as_ref().unwrap().get("chat").unwrap();
+    assert_eq!(channel.description.as_deref(), Some("The chat channel"));
+
+    let operation = spec.operations.as_ref().unwrap().get("sendChat").unwrap();
+    assert_eq!(
+        operation.description.as_deref(),
+        Some("Send a chat message")
+    );
+
+    // And they must survive serialization under the spec-mandated key.
+    let json = serde_json::to_value(&spec).unwrap();
+    assert_eq!(json["channels"]["chat"]["description"], "The chat channel");
+    assert_eq!(
+        json["operations"]["sendChat"]["description"],
+        "Send a chat message"
+    );
+}
+
+#[test]
+fn test_descriptions_omitted_when_absent() {
+    // description is optional: no key at all rather than a null.
+    #[derive(Serialize, Deserialize, JsonSchema, ToAsyncApiMessage)]
+    #[serde(tag = "type")]
+    pub enum NoDescMsg {
+        Ping { n: u32 },
+    }
+
+    #[derive(AsyncApi)]
+    #[asyncapi(title = "No Desc API", version = "1.0.0")]
+    #[asyncapi_channel(name = "plain", address = "/plain")]
+    #[asyncapi_operation(name = "sendPlain", action = "send", channel = "plain", messages = [NoDescMsg])]
+    pub struct NoDescApi;
+
+    let json = serde_json::to_value(NoDescApi::asyncapi_spec()).unwrap();
+    assert!(json["channels"]["plain"].get("description").is_none());
+    assert!(json["operations"]["sendPlain"].get("description").is_none());
+}
+
+#[test]
+fn test_operation_reply_is_emitted() {
+    // #20: request/reply operations describe where the answer goes.
+    #[derive(Serialize, Deserialize, JsonSchema, ToAsyncApiMessage)]
+    #[serde(tag = "type")]
+    pub enum AskMsg {
+        Ask { q: String },
+    }
+
+    #[derive(Serialize, Deserialize, JsonSchema, ToAsyncApiMessage)]
+    #[serde(tag = "type")]
+    pub enum AnswerMsg {
+        Answer { a: String },
+    }
+
+    #[derive(AsyncApi)]
+    #[asyncapi(title = "Reply API", version = "1.0.0")]
+    #[asyncapi_channel(name = "ask", address = "/ask")]
+    #[asyncapi_channel(name = "answers", address = "/answers")]
+    #[asyncapi_operation(
+        name = "askQuestion",
+        action = "send",
+        channel = "ask",
+        messages = [AskMsg],
+        reply(
+            channel = "answers",
+            address(location = "$message.header#/replyTo", description = "Where to answer"),
+            messages = [AnswerMsg]
+        )
+    )]
+    pub struct ReplyApi;
+
+    let json = serde_json::to_value(ReplyApi::asyncapi_spec()).unwrap();
+    let reply = &json["operations"]["askQuestion"]["reply"];
+
+    assert_eq!(reply["channel"]["$ref"], "#/channels/answers");
+    assert_eq!(reply["address"]["location"], "$message.header#/replyTo");
+    assert_eq!(reply["address"]["description"], "Where to answer");
+    assert_eq!(
+        reply["messages"][0]["$ref"],
+        "#/channels/answers/messages/Answer"
+    );
+
+    // Every ref the reply emits must resolve: the reply message has to be on
+    // the reply channel, and in components.
+    assert_eq!(
+        json["channels"]["answers"]["messages"]["Answer"]["$ref"],
+        "#/components/messages/Answer"
+    );
+    assert!(json["components"]["messages"]["Answer"].is_object());
+}
+
+#[test]
+fn test_operation_reply_address_only() {
+    // A reply may give only a runtime address, with no channel and no messages.
+    #[derive(Serialize, Deserialize, JsonSchema, ToAsyncApiMessage)]
+    #[serde(tag = "type")]
+    pub enum PingMsg {
+        Ping { n: u32 },
+    }
+
+    #[derive(AsyncApi)]
+    #[asyncapi(title = "Addr API", version = "1.0.0")]
+    #[asyncapi_channel(name = "ping", address = "/ping")]
+    #[asyncapi_operation(
+        name = "sendPing",
+        action = "send",
+        channel = "ping",
+        messages = [PingMsg],
+        reply(address(location = "$message.header#/replyTo"))
+    )]
+    pub struct AddrApi;
+
+    let json = serde_json::to_value(AddrApi::asyncapi_spec()).unwrap();
+    let reply = &json["operations"]["sendPing"]["reply"];
+
+    assert_eq!(reply["address"]["location"], "$message.header#/replyTo");
+    assert!(reply.get("channel").is_none());
+    assert!(reply.get("messages").is_none());
+    // An address with no description omits the key entirely.
+    assert!(reply["address"].get("description").is_none());
+}
+
+#[test]
+fn test_operation_without_reply_omits_key() {
+    #[derive(Serialize, Deserialize, JsonSchema, ToAsyncApiMessage)]
+    #[serde(tag = "type")]
+    pub enum PlainMsg {
+        Tick { n: u32 },
+    }
+
+    #[derive(AsyncApi)]
+    #[asyncapi(title = "Plain API", version = "1.0.0")]
+    #[asyncapi_channel(name = "ticks", address = "/ticks")]
+    #[asyncapi_operation(name = "sendTick", action = "send", channel = "ticks", messages = [PlainMsg])]
+    pub struct PlainApi;
+
+    let json = serde_json::to_value(PlainApi::asyncapi_spec()).unwrap();
+    assert!(json["operations"]["sendTick"].get("reply").is_none());
+}
+
+#[test]
+fn test_newtype_variant_keeps_tag_discriminant() {
+    // #18: an internally-tagged newtype variant is emitted by schemars as a
+    // $ref plus sibling properties carrying the tag. The untagged `Schema`
+    // enum used to match `Reference` first and drop those siblings, so the
+    // published payload schema no longer described what serde emits.
+    #[derive(Serialize, Deserialize, JsonSchema)]
+    pub struct JoinPayload {
+        pub username: String,
+        pub room: String,
+    }
+
+    #[derive(Serialize, Deserialize, JsonSchema, ToAsyncApiMessage)]
+    #[serde(tag = "type")]
+    pub enum Mixed {
+        #[serde(rename = "chat")]
+        Chat { text: String },
+        #[serde(rename = "user.join")]
+        UserJoin(JoinPayload),
+    }
+
+    let messages = Mixed::asyncapi_messages();
+    let join = messages
+        .iter()
+        .find(|m| m.name.as_deref() == Some("UserJoin"))
+        .expect("UserJoin message");
+
+    let payload = serde_json::to_value(&join.payload).unwrap();
+
+    // The discriminant must survive...
+    assert_eq!(
+        payload["properties"]["type"]["const"], "user.join",
+        "newtype variant lost its tag discriminant: {payload}"
+    );
+    assert_eq!(payload["required"][0], "type");
+    // ...alongside the reference to the inner type's schema.
+    assert_eq!(payload["$ref"], "#/components/schemas/JoinPayload");
+
+    // The struct-like variant is unaffected.
+    let chat = messages
+        .iter()
+        .find(|m| m.name.as_deref() == Some("Chat"))
+        .expect("Chat message");
+    let chat_payload = serde_json::to_value(&chat.payload).unwrap();
+    assert_eq!(chat_payload["properties"]["type"]["const"], "chat");
+
+    // And the schema still describes the value serde actually produces.
+    let wire = serde_json::to_value(Mixed::UserJoin(JoinPayload {
+        username: "ada".to_string(),
+        room: "lounge".to_string(),
+    }))
+    .unwrap();
+    assert_eq!(wire["type"], "user.join");
+}
+
+#[test]
+fn test_bare_ref_still_deserializes_as_reference() {
+    use asyncapi_rust::Schema;
+
+    // The narrowed impl must still recognise a lone $ref.
+    let bare: Schema =
+        serde_json::from_value(serde_json::json!({"$ref": "#/components/schemas/Foo"})).unwrap();
+    assert!(
+        matches!(bare, Schema::Reference { ref reference } if reference == "#/components/schemas/Foo"),
+        "bare $ref should be Schema::Reference, got {bare:?}"
+    );
+    // Round-trips unchanged.
+    assert_eq!(
+        serde_json::to_value(&bare).unwrap(),
+        serde_json::json!({"$ref": "#/components/schemas/Foo"})
+    );
+
+    // A $ref with siblings keeps everything.
+    let with_siblings: Schema = serde_json::from_value(serde_json::json!({
+        "$ref": "#/components/schemas/Foo",
+        "description": "annotated reference"
+    }))
+    .unwrap();
+    let round_tripped = serde_json::to_value(&with_siblings).unwrap();
+    assert_eq!(round_tripped["$ref"], "#/components/schemas/Foo");
+    assert_eq!(round_tripped["description"], "annotated reference");
+}
+
+#[test]
+fn test_tags_are_declared_and_referenced() {
+    // #16: tags are declared once with #[asyncapi_tag(...)] and referenced by
+    // name from info, servers, channels, operations, and messages.
+    #[derive(Serialize, Deserialize, JsonSchema, ToAsyncApiMessage)]
+    #[serde(tag = "type")]
+    pub enum TaggedMsg {
+        #[asyncapi(summary = "Chat", tags = ["chat"])]
+        Chat { text: String },
+    }
+
+    #[derive(AsyncApi)]
+    #[asyncapi(title = "Tagged API", version = "1.0.0", tags = ["public"])]
+    #[asyncapi_tag(name = "public", description = "Stable, public surface")]
+    #[asyncapi_tag(name = "chat", description = "Chat room messaging")]
+    #[asyncapi_server(name = "prod", host = "api.example.com", protocol = "wss", tags = ["public"])]
+    #[asyncapi_channel(name = "chat", address = "/chat", tags = ["chat"])]
+    #[asyncapi_operation(
+        name = "sendChat",
+        action = "send",
+        channel = "chat",
+        messages = [TaggedMsg],
+        tags = ["chat", "public"]
+    )]
+    pub struct TaggedApi;
+
+    let json = serde_json::to_value(TaggedApi::asyncapi_spec()).unwrap();
+
+    // Definitions land in components.tags, in declaration order.
+    let tags = &json["components"]["tags"];
+    assert_eq!(tags["public"]["name"], "public");
+    assert_eq!(tags["public"]["description"], "Stable, public surface");
+    assert_eq!(tags["chat"]["description"], "Chat room messaging");
+
+    // All five sites reference them rather than inlining.
+    assert_eq!(json["info"]["tags"][0]["$ref"], "#/components/tags/public");
+    assert_eq!(
+        json["servers"]["prod"]["tags"][0]["$ref"],
+        "#/components/tags/public"
+    );
+    assert_eq!(
+        json["channels"]["chat"]["tags"][0]["$ref"],
+        "#/components/tags/chat"
+    );
+    assert_eq!(
+        json["operations"]["sendChat"]["tags"][0]["$ref"],
+        "#/components/tags/chat"
+    );
+    assert_eq!(
+        json["operations"]["sendChat"]["tags"][1]["$ref"],
+        "#/components/tags/public"
+    );
+    assert_eq!(
+        json["components"]["messages"]["Chat"]["tags"][0]["$ref"],
+        "#/components/tags/chat"
+    );
+}
+
+#[test]
+fn test_untagged_document_omits_tag_keys() {
+    #[derive(Serialize, Deserialize, JsonSchema, ToAsyncApiMessage)]
+    #[serde(tag = "type")]
+    pub enum PlainTagMsg {
+        Ping { n: u32 },
+    }
+
+    #[derive(AsyncApi)]
+    #[asyncapi(title = "Plain API", version = "1.0.0")]
+    #[asyncapi_channel(name = "ping", address = "/ping")]
+    #[asyncapi_operation(name = "sendPing", action = "send", channel = "ping", messages = [PlainTagMsg])]
+    pub struct PlainTagApi;
+
+    let json = serde_json::to_value(PlainTagApi::asyncapi_spec()).unwrap();
+    assert!(json["info"].get("tags").is_none());
+    assert!(json["channels"]["ping"].get("tags").is_none());
+    assert!(json["operations"]["sendPing"].get("tags").is_none());
+    assert!(json["components"].get("tags").is_none());
+}
+
+#[test]
+fn test_tags_only_document_still_emits_components() {
+    // A document with tags but no message types must still get a components
+    // section, or every tag $ref would dangle.
+    #[derive(AsyncApi)]
+    #[asyncapi(title = "Tags Only", version = "1.0.0", tags = ["public"])]
+    #[asyncapi_tag(name = "public", description = "Public surface")]
+    pub struct TagsOnlyApi;
+
+    let json = serde_json::to_value(TagsOnlyApi::asyncapi_spec()).unwrap();
+    assert_eq!(json["components"]["tags"]["public"]["name"], "public");
+    assert!(json["components"].get("messages").is_none());
+}
+
+#[test]
+fn test_channel_and_operation_titles_and_summaries() {
+    #[derive(AsyncApi)]
+    #[asyncapi(title = "Chat API", version = "1.0.0")]
+    #[asyncapi_channel(
+        name = "chat",
+        address = "/ws/chat",
+        title = "Chat",
+        summary = "Every room's messages"
+    )]
+    #[asyncapi_operation(
+        name = "sendMessage",
+        action = "send",
+        channel = "chat",
+        title = "Send a message",
+        summary = "Post to a room"
+    )]
+    struct ChatApi;
+
+    let json = serde_json::to_value(ChatApi::asyncapi_spec()).unwrap();
+    assert_eq!(json["channels"]["chat"]["title"], "Chat");
+    assert_eq!(json["channels"]["chat"]["summary"], "Every room's messages");
+    assert_eq!(json["operations"]["sendMessage"]["title"], "Send a message");
+    assert_eq!(
+        json["operations"]["sendMessage"]["summary"],
+        "Post to a room"
+    );
+    assert!(json["channels"]["chat"].get("description").is_none());
+}
+
+#[test]
+fn test_specification_extensions_on_every_attribute() {
+    // #13: `extensions(...)` puts `x-` fields on each object the derives emit.
+    const MAX_ROOMS: u32 = 50;
+
+    #[derive(Serialize, Deserialize, JsonSchema, ToAsyncApiMessage)]
+    #[serde(tag = "type")]
+    pub enum ExtMsg {
+        #[asyncapi(extensions("x-deprecated-in" = "2.0", "x-sample" = { "type": "Ping" }))]
+        Ping,
+        Pong,
+    }
+
+    #[derive(Serialize, Deserialize, JsonSchema, ToAsyncApiMessage)]
+    #[asyncapi(extensions("x-struct" = true))]
+    pub struct ExtReply {
+        ok: bool,
+    }
+
+    #[derive(AsyncApi)]
+    #[asyncapi(
+        title = "Ext API",
+        version = "1.0.0",
+        extensions("x-root" = "doc", "x-limits" = { "rooms": MAX_ROOMS, "burst": [1, 2] }),
+        info_extensions("x-logo" = { "url": "https://example.com/logo.png" })
+    )]
+    #[asyncapi_tag(name = "chat", extensions("x-tag" = 1))]
+    #[asyncapi_server(
+        name = "prod",
+        host = "chat.example.com",
+        protocol = "wss",
+        variable(name = "region", default = "us", extensions("x-var" = "v")),
+        extensions("x-server" = null)
+    )]
+    #[asyncapi_channel(
+        name = "chat",
+        address = "/chat/{room}",
+        parameter(name = "room", extensions("x-param" = -1)),
+        extensions("x-channel" = 2.5)
+    )]
+    #[asyncapi_channel(name = "replies", address = "/replies")]
+    #[asyncapi_operation(
+        name = "send",
+        action = "send",
+        channel = "chat",
+        messages = [ExtMsg],
+        reply(
+            channel = "replies",
+            address(location = "$message.header#/replyTo", extensions("x-address" = "a")),
+            messages = [ExtReply],
+            extensions("x-reply" = "r")
+        ),
+        extensions("x-operation" = ["a", "b"])
+    )]
+    struct ExtApi;
+
+    let json = serde_json::to_value(ExtApi::asyncapi_spec()).unwrap();
+
+    assert_eq!(json["x-root"], "doc");
+    assert_eq!(
+        json["x-limits"],
+        serde_json::json!({ "rooms": 50, "burst": [1, 2] })
+    );
+    assert_eq!(
+        json["info"]["x-logo"]["url"],
+        "https://example.com/logo.png"
+    );
+    assert_eq!(json["components"]["tags"]["chat"]["x-tag"], 1);
+    assert_eq!(json["servers"]["prod"]["x-server"], serde_json::Value::Null);
+    assert!(json["servers"]["prod"].get("x-server").is_some());
+    assert_eq!(json["servers"]["prod"]["variables"]["region"]["x-var"], "v");
+    assert_eq!(json["channels"]["chat"]["x-channel"], 2.5);
+    assert_eq!(
+        json["channels"]["chat"]["parameters"]["room"]["x-param"],
+        -1
+    );
+    assert!(json["channels"]["replies"].get("x-channel").is_none());
+
+    let op = &json["operations"]["send"];
+    assert_eq!(op["x-operation"], serde_json::json!(["a", "b"]));
+    assert_eq!(op["reply"]["x-reply"], "r");
+    assert_eq!(op["reply"]["address"]["x-address"], "a");
+
+    let messages = &json["components"]["messages"];
+    assert_eq!(messages["Ping"]["x-deprecated-in"], "2.0");
+    assert_eq!(messages["Ping"]["x-sample"]["type"], "Ping");
+    assert!(messages["Pong"].get("x-deprecated-in").is_none());
+    assert_eq!(messages["ExtReply"]["x-struct"], true);
+
+    // Unset extensions add nothing to the document
+    assert!(
+        json["channels"]["replies"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .all(|key| !key.starts_with("x-"))
+    );
+}
+
+#[test]
+fn test_specification_extensions_serde_keeps_only_x_keys() {
+    use asyncapi_rust::Channel;
+
+    // Deserializing: x- keys are collected, unknown non-x keys are dropped
+    let channel: Channel = serde_json::from_value(serde_json::json!({
+        "address": "/chat",
+        "x-owner": "chat-team",
+        "x-limits": { "rate": 10 },
+        "notInTheSpec": true
+    }))
+    .unwrap();
+    assert_eq!(channel.address.as_deref(), Some("/chat"));
+    assert_eq!(channel.extensions.len(), 2);
+    assert_eq!(channel.extensions["x-owner"], "chat-team");
+    assert!(!channel.extensions.contains_key("notInTheSpec"));
+
+    // Serializing: a non-x key set in code is skipped rather than colliding
+    // with a real field
+    let mut channel = channel;
+    channel
+        .extensions
+        .insert("address".to_string(), serde_json::json!("/shadowed"));
+    let json = serde_json::to_value(&channel).unwrap();
+    assert_eq!(json["address"], "/chat");
+    assert_eq!(json["x-owner"], "chat-team");
+
+    // Round trip of a whole document keeps extensions at every level
+    let spec: asyncapi_rust::AsyncApiSpec = serde_json::from_value(serde_json::json!({
+        "asyncapi": "3.0.0",
+        "x-root": 1,
+        "info": { "title": "T", "version": "1", "x-info": 2 },
+        "channels": { "c": { "address": "/c", "x-c": 3 } }
+    }))
+    .unwrap();
+    let back = serde_json::to_value(&spec).unwrap();
+    assert_eq!(back["x-root"], 1);
+    assert_eq!(back["info"]["x-info"], 2);
+    assert_eq!(back["channels"]["c"]["x-c"], 3);
 }

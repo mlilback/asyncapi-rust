@@ -216,18 +216,18 @@ fn main() {
 
     // Display messages
     println!("📨 Messages:");
-    if let Some(components) = &spec.components {
-        if let Some(messages) = &components.messages {
-            for (name, message) in messages {
-                println!("  • {}", name);
-                if let Some(summary) = &message.summary {
-                    println!("    Summary: {}", summary);
-                }
-                if let Some(content_type) = &message.content_type {
-                    println!("    Content-Type: {}", content_type);
-                }
-                println!();
+    if let Some(components) = &spec.components
+        && let Some(messages) = &components.messages
+    {
+        for (name, message) in messages {
+            println!("  • {}", name);
+            if let Some(summary) = &message.summary {
+                println!("    Summary: {}", summary);
             }
+            if let Some(content_type) = &message.content_type {
+                println!("    Content-Type: {}", content_type);
+            }
+            println!();
         }
     }
 

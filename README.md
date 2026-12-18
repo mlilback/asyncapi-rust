@@ -12,6 +12,7 @@ Generate AsyncAPI documentation directly from your Rust code using procedural ma
 ## Table of Contents
 
 - [Features](#features)
+- [Migrating from 0.5.x](#migrating-from-05x)
 - [Migrating from 0.4.x](#migrating-from-04x)
 - [Migrating from 0.3.x](#migrating-from-03x)
 - [Migrating from 0.2.x](#migrating-from-02x)
@@ -19,6 +20,9 @@ Generate AsyncAPI documentation directly from your Rust code using procedural ma
   - [Message Integration](#message-integration)
   - [Server Variables and Channel Parameters](#server-variables-and-channel-parameters)
   - [Message Naming and Disambiguation](#message-naming-and-disambiguation)
+  - [Request/Reply Operations](#requestreply-operations)
+  - [Tags](#tags)
+  - [Specification Extensions](#specification-extensions)
 - [Examples](#examples)
 - [Motivation](#motivation)
 - [Comparison: Manual vs Generated](#comparison-manual-vs-generated)
@@ -42,6 +46,35 @@ Generate AsyncAPI documentation directly from your Rust code using procedural ma
 - 🌐 **Framework agnostic**: Works with actix-ws, axum, or any serde-compatible types
 - 📦 **Binary protocols**: Support for mixed text/binary WebSocket messages (Arrow IPC, Protobuf, etc.)
 - 🔌 **Protocol bindings**: MQTT server, operation, and message bindings (more protocols planned)
+- 🏷️ **Tags**: Declare once, reference from servers, channels, operations, and messages
+- 🧩 **Specification extensions**: Add `x-` fields to any generated object
+
+## Migrating from 0.5.x
+
+**The minimum supported Rust version is now 1.88** (was 1.85).
+
+**New in 0.6.0:** request/reply operations, tags, specification extensions (`x-` fields), titles, summaries and descriptions on channels and operations, and fixes for tag discriminants on newtype enum variants and for container `rename_all` on tagged enums.
+
+`Channel` gained `title`, `summary` and `description` fields, and `Operation` gained those three plus `reply`. All are `Option<_>`, and `Channel` now derives `Default` (as `Operation` already did), so deserialization, `..Default::default()`, and read-only access compile unchanged. **If you construct `Channel` or `Operation` with an explicit struct literal**, add the new fields or use the spread:
+
+```rust
+let channel = asyncapi_rust::Channel {
+    address: Some("/ws/chat".to_string()),
+    messages: None,
+    parameters: None,
+    ..Default::default()
+};
+```
+
+Tags add a `tags` field to `Info`, `Server`, `Channel`, `Operation`, and `Message`, and a `tags` field to `Components`. `Info` now derives `Default` for the same reason. All are `Option<_>` with `#[serde(default)]`, so only explicit struct literals need updating.
+
+Specification extensions add an `extensions: IndexMap<String, serde_json::Value>` field to `AsyncApiSpec`, `Info`, `Server`, `ServerVariable`, `Channel`, `Parameter`, `Message`, `Operation`, `OperationReply`, `OperationReplyAddress`, `Components`, and `Tag`. `ServerVariable`, `Parameter`, and `Components` now derive `Default`, so every one of these can take `..Default::default()`. On deserialization the field collects the object's `x-` keys; other unrecognized keys are still dropped.
+
+`description` on `#[asyncapi_channel(...)]` and `#[asyncapi_operation(...)]` was previously accepted and silently discarded; it is now emitted. If you had descriptions on those attributes, they will start appearing in the generated document.
+
+Generated payload schemas for **internally-tagged newtype enum variants** now carry their tag discriminant. Previously a variant like `UserJoin(UserJoin)` produced a bare `{"$ref": "..."}`, omitting the `"type": {"const": "user.join"}` that serde actually puts on the wire; it now emits the `$ref` alongside the tag property, as JSON Schema 2020-12 allows. Consumers validating against the old schema were accepting messages without checking the discriminant.
+
+Internally tagged enums now honor a container-level `#[serde(rename_all = "...")]` when matching each variant to its payload schema. Previously a variant like `NextTrack` under `rename_all = "snake_case"` missed its `next_track` schema, and its message payload fell back to the whole enum's `oneOf`.
 
 ## Migrating from 0.4.x
 
@@ -95,7 +128,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-asyncapi-rust = "0.4"
+asyncapi-rust = "0.6"
 serde = { version = "1.0", features = ["derive"] }
 schemars = { version = "1.1", features = ["derive"] }
 
@@ -255,6 +288,132 @@ Both messages appear in `components.messages` under distinct keys (`GetInfo` and
 - `message_name = "CustomName"`: Override the default (variant ident) for a single variant
 - An empty serde rename (`#[serde(rename = "")]`) automatically falls back to the variant identifier — no override needed
 
+### Request/Reply Operations
+
+Operations that expect an answer describe it with `reply(...)`:
+
+```rust
+#[derive(AsyncApi)]
+#[asyncapi(title = "Reply API", version = "1.0.0")]
+#[asyncapi_channel(name = "ask", address = "/ask", description = "Incoming questions")]
+#[asyncapi_channel(name = "answers", address = "/answers")]
+#[asyncapi_operation(
+    name = "askQuestion",
+    action = "send",
+    channel = "ask",
+    description = "Ask a question and await the answer",
+    messages = [Question],
+    reply(
+        channel = "answers",
+        address(location = "$message.header#/replyTo", description = "Where to answer"),
+        messages = [Answer]
+    )
+)]
+struct ChatApi;
+```
+
+`reply(...)` accepts:
+- `channel`: The channel the reply is sent to. Must be a declared channel — an unknown name is a compile error.
+- `address(location, description)`: A runtime expression for the reply destination. `location` is required when `address` is given.
+- `messages`: Message types the reply may carry. Requires `channel`, since replies reference the reply channel's messages.
+
+At least one of `channel` or `address` is required. Reply message types are added to the reply channel and to `components.messages` automatically, so the generated `$ref`s all resolve.
+
+`description` is also accepted on `#[asyncapi_channel(...)]` and `#[asyncapi_operation(...)]` and emitted on the corresponding object.
+
+### Tags
+
+Tags categorize servers, channels, operations, and messages. Declare each one once with `#[asyncapi_tag(...)]`, then reference it by name:
+
+```rust
+#[derive(AsyncApi)]
+#[asyncapi(title = "Chat API", version = "1.0.0", tags = ["public"])]
+#[asyncapi_tag(name = "public", description = "Stable, publicly documented surface")]
+#[asyncapi_tag(name = "chat", description = "Chat room messaging")]
+#[asyncapi_server(name = "production", host = "api.example.com", protocol = "wss", tags = ["public"])]
+#[asyncapi_channel(name = "chat", address = "/ws/chat", tags = ["chat"])]
+#[asyncapi_operation(
+    name = "sendChatMessage",
+    action = "send",
+    channel = "chat",
+    messages = [ChatMessage],
+    tags = ["chat", "public"]
+)]
+struct ChatApi;
+```
+
+Messages carry tags through their own `#[asyncapi(...)]` attribute:
+
+```rust
+#[derive(Serialize, Deserialize, JsonSchema, ToAsyncApiMessage)]
+#[serde(tag = "type")]
+pub enum ChatMessage {
+    #[asyncapi(summary = "User joins", tags = ["chat"])]
+    UserJoin { username: String, room: String },
+}
+```
+
+Each declaration becomes one entry in `components.tags`, and every use site emits a `$ref` to it:
+
+```json
+{
+  "channels": {
+    "chat": { "address": "/ws/chat", "tags": [{ "$ref": "#/components/tags/chat" }] }
+  },
+  "components": {
+    "tags": { "chat": { "name": "chat", "description": "Chat room messaging" } }
+  }
+}
+```
+
+Referencing a tag that was never declared is a compile error:
+
+```
+error: unknown tag "chatt" on operation 'sendChatMessage'; declare it with #[asyncapi_tag(name = "chatt", ...)]
+```
+
+Tags on messages are the one exception: `ToAsyncApiMessage` can't see the API struct's declarations, so those names are emitted without validation.
+
+### Specification Extensions
+
+AsyncAPI lets most objects carry extra fields whose names start with `x-`. Add them with `extensions(...)` on any of the attributes, including the nested `variable(...)`, `parameter(...)`, `reply(...)`, and `address(...)`. `#[asyncapi(...)]` on the API struct takes `extensions(...)` for the document root and `info_extensions(...)` for `info`:
+
+```rust
+const MAX_ROOMS: u32 = 50;
+
+#[derive(AsyncApi)]
+#[asyncapi(
+    title = "Chat API",
+    version = "1.0.0",
+    info_extensions("x-logo" = { "url": "https://example.com/logo.png" })
+)]
+#[asyncapi_channel(
+    name = "chat",
+    address = "/ws/chat",
+    extensions("x-owner" = "chat-team", "x-limits" = { "rooms": MAX_ROOMS })
+)]
+struct ChatApi;
+
+#[derive(Serialize, Deserialize, JsonSchema, ToAsyncApiMessage)]
+#[serde(tag = "type")]
+pub enum ChatMessage {
+    #[asyncapi(extensions("x-deprecated-in" = "2.0"))]
+    LegacyPing,
+}
+```
+
+Each value is passed to `serde_json::json!`, so it can be a JSON literal, an inline object or array, or a Rust expression such as `MAX_ROOMS`. The fields appear inline on the object:
+
+```json
+{
+  "channels": {
+    "chat": { "address": "/ws/chat", "x-owner": "chat-team", "x-limits": { "rooms": 50 } }
+  }
+}
+```
+
+A key that doesn't start with `x-`, or a key repeated on the same object, is a compile error. The `extensions` map on the model types holds the same fields for code that builds or reads a spec directly, and only its `x-` keys are serialized.
+
 ## Examples
 
 See working examples in the `examples/` directory:
@@ -264,6 +423,8 @@ See working examples in the `examples/` directory:
 - **`message_integration.rs`** - Automatic message integration with `#[asyncapi_messages(...)]`
 - **`server_variables.rs`** - Server variables and channel parameters for dynamic paths
 - **`mqtt_bindings.rs`** - MQTT server, operation, and message protocol bindings
+- **`request_reply.rs`** - Request/reply operations with `reply(...)`
+- **`tags.rs`** - Reusable tags on servers, channels, operations, and messages
 - **`asyncapi_derive.rs`** - Using `#[derive(AsyncApi)]` for specs
 - **`full_asyncapi_derive.rs`** - Complete spec with servers, channels, operations
 - **`generate_spec_file.rs`** - Generating specification files
@@ -363,7 +524,7 @@ pub enum TimestampedMessage {
 **Cargo.toml configuration:**
 ```toml
 [dependencies]
-asyncapi-rust = "0.4"
+asyncapi-rust = "0.6"
 chrono = { version = "0.4", features = ["serde"] }
 schemars = { version = "1.1", features = ["derive", "chrono04"] }
 ```

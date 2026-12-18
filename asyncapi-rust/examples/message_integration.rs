@@ -156,20 +156,20 @@ fn main() {
     }
 
     // Display messages (automatically populated from ChatMessage and SystemMessage)
-    if let Some(components) = &spec.components {
-        if let Some(messages) = &components.messages {
-            println!("Messages (automatically included from message types):");
-            for (name, message) in messages {
-                println!("  - {}", name);
-                if let Some(summary) = &message.summary {
-                    println!("    Summary: {}", summary);
-                }
-                if let Some(desc) = &message.description {
-                    println!("    Description: {}", desc);
-                }
+    if let Some(components) = &spec.components
+        && let Some(messages) = &components.messages
+    {
+        println!("Messages (automatically included from message types):");
+        for (name, message) in messages {
+            println!("  - {}", name);
+            if let Some(summary) = &message.summary {
+                println!("    Summary: {}", summary);
             }
-            println!();
+            if let Some(desc) = &message.description {
+                println!("    Description: {}", desc);
+            }
         }
+        println!();
     }
 
     // Serialize to JSON
