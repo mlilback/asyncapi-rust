@@ -49,12 +49,14 @@ fn message_type_path(ty: syn::Type, attr_name: &str) -> syn::Result<Path> {
     Ok(type_path.path.clone())
 }
 
-/// Parse `tags = ["a", "b"]` from nested meta.
+/// Parse a list of names, `tags = ["a", "b"]` or `security = ["a", "b"]`,
+/// from nested meta.
 ///
-/// Tag references are plain names; they are resolved against the
-/// `#[asyncapi_tag(...)]` declarations when the spec is generated, so an
-/// unknown name becomes a compile error rather than a dangling `$ref`.
-fn extract_tag_names(nested: &syn::meta::ParseNestedMeta) -> syn::Result<Vec<String>> {
+/// The names are references, resolved against the `#[asyncapi_tag(...)]` or
+/// `#[asyncapi_security_scheme(...)]` declarations when the spec is generated,
+/// so an unknown name becomes a compile error rather than a dangling `$ref`.
+/// The literals are kept so that error can point at the misspelled name.
+fn extract_name_refs(nested: &syn::meta::ParseNestedMeta) -> syn::Result<Vec<LitStr>> {
     use syn::Token;
     use syn::punctuated::Punctuated;
 
@@ -63,7 +65,7 @@ fn extract_tag_names(nested: &syn::meta::ParseNestedMeta) -> syn::Result<Vec<Str
     syn::bracketed!(content in nested.input);
     let names: Punctuated<LitStr, Token![,]> =
         content.parse_terminated(|stream| stream.parse(), Token![,])?;
-    Ok(names.into_iter().map(|lit| lit.value()).collect())
+    Ok(names.into_iter().collect())
 }
 
 /// Extract a tag declaration from `#[asyncapi_tag(name = "...", description = "...")]`
@@ -114,7 +116,7 @@ pub struct AsyncApiSpecMeta {
     /// Tags declared with #[asyncapi_tag(...)], becoming components.tags
     pub tag_defs: Vec<TagMeta>,
     /// Tag names referenced from #[asyncapi(tags = [...])] for info.tags
-    pub tags: Vec<String>,
+    pub tags: Vec<LitStr>,
     /// Extensions on the document root, from `extensions(...)`
     pub extensions: Vec<ExtensionMeta>,
     /// Extensions on the Info object, from `info_extensions(...)`
@@ -143,9 +145,9 @@ pub struct ServerMeta {
     pub description: Option<String>,
     pub variables: Vec<ServerVariableMeta>,
     pub mqtt: Option<MqttServerBindingsMeta>,
-    pub tags: Vec<String>,
+    pub tags: Vec<LitStr>,
     /// Security scheme names from `security = [...]`
-    pub security: Vec<String>,
+    pub security: Vec<LitStr>,
     /// Specification extensions from `extensions("x-..." = ...)`
     pub extensions: Vec<ExtensionMeta>,
 }
@@ -196,7 +198,7 @@ pub struct ChannelMeta {
     pub summary: Option<String>,
     pub description: Option<String>,
     pub parameters: Vec<ParameterMeta>,
-    pub tags: Vec<String>,
+    pub tags: Vec<LitStr>,
     /// Specification extensions from `extensions("x-..." = ...)`
     pub extensions: Vec<ExtensionMeta>,
 }
@@ -226,9 +228,9 @@ pub struct OperationMeta {
     pub messages: Vec<Path>,
     pub mqtt: Option<OperationMqttBindingsMeta>,
     pub reply: Option<OperationReplyMeta>,
-    pub tags: Vec<String>,
+    pub tags: Vec<LitStr>,
     /// Security scheme names from `security = [...]`
-    pub security: Vec<String>,
+    pub security: Vec<LitStr>,
     /// Specification extensions from `extensions("x-..." = ...)`
     pub extensions: Vec<ExtensionMeta>,
 }
@@ -298,7 +300,7 @@ pub fn extract_asyncapi_spec_meta(attrs: &[Attribute]) -> syn::Result<AsyncApiSp
                     let s: syn::LitStr = value.parse()?;
                     meta.description = Some(s.value());
                 } else if nested.path.is_ident("tags") {
-                    meta.tags = extract_tag_names(&nested)?;
+                    meta.tags = extract_name_refs(&nested)?;
                 } else if nested.path.is_ident("extensions") {
                     parse_extensions_into(&nested, &mut meta.extensions)?;
                 } else if nested.path.is_ident("info_extensions") {
@@ -398,9 +400,9 @@ fn extract_server(attr: &Attribute) -> syn::Result<Option<ServerMeta>> {
                 mqtt = Some(var);
             }
         } else if nested.path.is_ident("tags") {
-            tags = extract_tag_names(&nested)?;
+            tags = extract_name_refs(&nested)?;
         } else if nested.path.is_ident("security") {
-            security = extract_tag_names(&nested)?;
+            security = extract_name_refs(&nested)?;
         } else if nested.path.is_ident("extensions") {
             parse_extensions_into(&nested, &mut extensions)?;
         }
@@ -612,7 +614,7 @@ fn extract_channel(attr: &Attribute) -> syn::Result<Option<ChannelMeta>> {
                 parameters.push(param);
             }
         } else if nested.path.is_ident("tags") {
-            tags = extract_tag_names(&nested)?;
+            tags = extract_name_refs(&nested)?;
         } else if nested.path.is_ident("extensions") {
             parse_extensions_into(&nested, &mut extensions)?;
         }
@@ -794,9 +796,9 @@ fn extract_operation(attr: &Attribute) -> syn::Result<Option<OperationMeta>> {
         } else if nested.path.is_ident("reply") {
             reply = Some(extract_operation_reply(&nested)?);
         } else if nested.path.is_ident("tags") {
-            tags = extract_tag_names(&nested)?;
+            tags = extract_name_refs(&nested)?;
         } else if nested.path.is_ident("security") {
-            security = extract_tag_names(&nested)?;
+            security = extract_name_refs(&nested)?;
         } else if nested.path.is_ident("extensions") {
             parse_extensions_into(&nested, &mut extensions)?;
         }
@@ -1226,12 +1228,10 @@ mod tests {
         assert_eq!(meta.tag_defs[1].name, "chat");
         assert!(meta.tag_defs[1].description.is_none());
 
-        assert_eq!(meta.tags, vec!["public".to_string()]);
-        assert_eq!(meta.channels[0].tags, vec!["chat".to_string()]);
-        assert_eq!(
-            meta.operations[0].tags,
-            vec!["chat".to_string(), "public".to_string()]
-        );
+        let values = |lits: &[LitStr]| lits.iter().map(LitStr::value).collect::<Vec<_>>();
+        assert_eq!(values(&meta.tags), ["public"]);
+        assert_eq!(values(&meta.channels[0].tags), ["chat"]);
+        assert_eq!(values(&meta.operations[0].tags), ["chat", "public"]);
     }
 
     #[test]

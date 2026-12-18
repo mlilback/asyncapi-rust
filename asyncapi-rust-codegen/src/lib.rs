@@ -844,40 +844,42 @@ pub fn derive_asyncapi(input: TokenStream) -> TokenStream {
     };
 
     // Tag references are validated against the `#[asyncapi_tag(...)]`
-    // declarations, so a typo is a compile error rather than a `$ref` into a
-    // components section that never gains the entry.
+    // declarations, so a typo is a compile error, pointing at the name, rather
+    // than a `$ref` into a components section that never gains the entry.
     let declared_tags: Vec<&str> = spec_meta
         .tag_defs
         .iter()
         .map(|tag| tag.name.as_str())
         .collect();
 
-    let tag_refs = |names: &[String], site: &str| -> Result<proc_macro2::TokenStream, syn::Error> {
-        if names.is_empty() {
-            return Ok(quote! { None });
-        }
-        let entries = names
-            .iter()
-            .map(|name| {
-                if !declared_tags.contains(&name.as_str()) {
-                    return Err(syn::Error::new(
-                        proc_macro2::Span::call_site(),
-                        format!(
-                            "unknown tag \"{name}\" on {site}; declare it with \
+    let tag_refs =
+        |names: &[syn::LitStr], site: &str| -> Result<proc_macro2::TokenStream, syn::Error> {
+            if names.is_empty() {
+                return Ok(quote! { None });
+            }
+            let entries = names
+                .iter()
+                .map(|lit| {
+                    let name = lit.value();
+                    if !declared_tags.contains(&name.as_str()) {
+                        return Err(syn::Error::new(
+                            lit.span(),
+                            format!(
+                                "unknown tag \"{name}\" on {site}; declare it with \
                              #[asyncapi_tag(name = \"{name}\", ...)]"
-                        ),
-                    ));
-                }
-                Ok(quote! {
-                    asyncapi_rust::TagRef::Reference {
-                        reference: format!("#/components/tags/{}", #name),
+                            ),
+                        ));
                     }
+                    Ok(quote! {
+                        asyncapi_rust::TagRef::Reference {
+                            reference: format!("#/components/tags/{}", #name),
+                        }
+                    })
                 })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+                .collect::<Result<Vec<_>, _>>()?;
 
-        Ok(quote! { Some(vec![#(#entries),*]) })
-    };
+            Ok(quote! { Some(vec![#(#entries),*]) })
+        };
 
     // Security references work like tag references: each name must be
     // declared with #[asyncapi_security_scheme(...)].
@@ -888,16 +890,17 @@ pub fn derive_asyncapi(input: TokenStream) -> TokenStream {
         .collect();
 
     let security_refs =
-        |names: &[String], site: &str| -> Result<proc_macro2::TokenStream, syn::Error> {
+        |names: &[syn::LitStr], site: &str| -> Result<proc_macro2::TokenStream, syn::Error> {
             if names.is_empty() {
                 return Ok(quote! { None });
             }
             let entries = names
                 .iter()
-                .map(|name| {
+                .map(|lit| {
+                    let name = lit.value();
                     if !declared_schemes.contains(&name.as_str()) {
                         return Err(syn::Error::new(
-                            proc_macro2::Span::call_site(),
+                            lit.span(),
                             format!(
                                 "unknown security scheme \"{name}\" on {site}; declare it with \
                                  #[asyncapi_security_scheme(name = \"{name}\", ...)]"
