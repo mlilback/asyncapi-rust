@@ -113,10 +113,10 @@ fn main() {
     if let Some(operations) = &spec.operations {
         println!("   Operations: {}", operations.len());
     }
-    if let Some(components) = &spec.components {
-        if let Some(msgs) = &components.messages {
-            println!("   Messages: {}", msgs.len());
-        }
+    if let Some(components) = &spec.components
+        && let Some(msgs) = &components.messages
+    {
+        println!("   Messages: {}", msgs.len());
     }
 }
 

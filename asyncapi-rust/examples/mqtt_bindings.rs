@@ -108,17 +108,17 @@ fn main() {
     }
 
     // Display messages (automatically populated from MqttMessage)
-    if let Some(components) = &spec.components {
-        if let Some(messages) = &components.messages {
-            println!("Messages (automatically included from message types):");
-            for (name, message) in messages {
-                println!("  - {}", name);
-                if let Some(mqtt) = message.bindings.as_ref().and_then(|b| b.mqtt.as_ref()) {
-                    println!("    Mqtt Bindings: {:?}", mqtt);
-                }
+    if let Some(components) = &spec.components
+        && let Some(messages) = &components.messages
+    {
+        println!("Messages (automatically included from message types):");
+        for (name, message) in messages {
+            println!("  - {}", name);
+            if let Some(mqtt) = message.bindings.as_ref().and_then(|b| b.mqtt.as_ref()) {
+                println!("    Mqtt Bindings: {:?}", mqtt);
             }
-            println!();
         }
+        println!();
     }
 
     // Display Operations

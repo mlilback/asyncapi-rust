@@ -654,10 +654,10 @@ fn test_shared_defs_hoisted_to_components_schemas() {
         let mut bad = Vec::new();
         match v {
             serde_json::Value::Object(map) => {
-                if let Some(r) = map.get("$ref").and_then(|r| r.as_str()) {
-                    if r.starts_with("#/$defs/") {
-                        bad.push(r.to_string());
-                    }
+                if let Some(r) = map.get("$ref").and_then(|r| r.as_str())
+                    && r.starts_with("#/$defs/")
+                {
+                    bad.push(r.to_string());
                 }
                 for val in map.values() {
                     bad.extend(find_bad_refs(val));

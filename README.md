@@ -51,6 +51,8 @@ Generate AsyncAPI documentation directly from your Rust code using procedural ma
 
 ## Migrating from 0.5.x
 
+**The minimum supported Rust version is now 1.88** (was 1.85).
+
 **New in 0.6.0:** request/reply operations, tags, specification extensions (`x-` fields), titles, summaries and descriptions on channels and operations, and fixes for tag discriminants on newtype enum variants and for container `rename_all` on tagged enums.
 
 `Channel` gained `title`, `summary` and `description` fields, and `Operation` gained those three plus `reply`. All are `Option<_>`, and `Channel` now derives `Default` (as `Operation` already did), so deserialization, `..Default::default()`, and read-only access compile unchanged. **If you construct `Channel` or `Operation` with an explicit struct literal**, add the new fields or use the spread:

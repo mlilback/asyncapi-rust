@@ -2,6 +2,8 @@
 
 ### Build
 
+- Raise the minimum supported Rust version to 1.88
+
 - **deps:** Move to syn 3 and require serde_json >= 1.0.157
 
 
