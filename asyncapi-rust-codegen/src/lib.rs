@@ -103,6 +103,7 @@
 //! - `content_type = "..."` - Content type (defaults to "application/json")
 //! - `triggers_binary` - Flag for binary messages (sets content_type to "application/octet-stream")
 //! - `tags = ["a", "b"]` - Tag names declared with `#[asyncapi_tag(...)]` on the API struct
+//! - `extensions("x-..." = value, ...)` - Specification extensions (optional; see below)
 //!
 //! ### `#[asyncapi(...)]` on API specs
 //!
@@ -112,6 +113,8 @@
 //! - `version = "..."` - API version (required)
 //! - `description = "..."` - API description (optional)
 //! - `tags = ["a", "b"]` - Tag names to attach to `info`
+//! - `extensions("x-..." = value, ...)` - Specification extensions on the document root
+//! - `info_extensions("x-..." = value, ...)` - Specification extensions on `info`
 //!
 //! ### `#[asyncapi_tag(...)]`
 //!
@@ -119,6 +122,7 @@
 //!
 //! - `name = "..."` - Tag name (required)
 //! - `description = "..."` - Tag description (optional)
+//! - `extensions("x-..." = value, ...)` - Specification extensions (optional; see below)
 //!
 //! Tags are referenced by name from `#[asyncapi(...)]`, `#[asyncapi_server(...)]`,
 //! `#[asyncapi_channel(...)]`, `#[asyncapi_operation(...)]`, and message-level
@@ -134,6 +138,7 @@
 //! - `protocol = "..."` - Protocol (e.g., "wss", "ws", "grpc") (required)
 //! - `description = "..."` - Server description (optional)
 //! - `tags = ["a", "b"]` - Tag names for this server (optional)
+//! - `extensions("x-..." = value, ...)` - Specification extensions (optional; see below)
 //!
 //! ### `#[asyncapi_channel(...)]`
 //!
@@ -145,6 +150,7 @@
 //! - `summary = "..."` - Channel summary (optional)
 //! - `description = "..."` - Channel description (optional)
 //! - `tags = ["a", "b"]` - Tag names for this channel (optional)
+//! - `extensions("x-..." = value, ...)` - Specification extensions (optional; see below)
 //!
 //! ### `#[asyncapi_operation(...)]`
 //!
@@ -159,6 +165,7 @@
 //! - `messages = [Type1, Type2, ...]` - Message types available for this operation (optional)
 //! - `reply(...)` - Reply information for request/reply operations (optional)
 //! - `tags = ["a", "b"]` - Tag names for this operation (optional)
+//! - `extensions("x-..." = value, ...)` - Specification extensions (optional; see below)
 //!
 //! ### `reply(...)` inside `#[asyncapi_operation(...)]`
 //!
@@ -191,6 +198,28 @@
 //! added to the channel that the operation references. Operation messages reference the channel's
 //! messages (e.g., `#/channels/{channel}/messages/{message}`), while channel messages reference
 //! the components section (e.g., `#/components/messages/{message}`), following AsyncAPI 3.0 spec.
+//!
+//! ### `extensions(...)`: specification extensions
+//!
+//! Every attribute above, and the nested `variable(...)`, `parameter(...)`,
+//! `reply(...)` and `address(...)`, accepts `extensions(...)` to add `x-` fields to
+//! the object it generates. Keys must start with `x-`. Each value goes to
+//! `serde_json::json!`, so it can be any JSON value written inline or a Rust
+//! expression:
+//!
+//! ```ignore
+//! const MAX_ROOMS: u32 = 50;
+//!
+//! #[asyncapi_channel(
+//!     name = "chat",
+//!     address = "/ws/chat",
+//!     extensions(
+//!         "x-owner" = "chat-team",
+//!         "x-limits" = { "rooms": MAX_ROOMS, "burst": [1, 2] },
+//!         "x-internal" = true
+//!     )
+//! )]
+//! ```
 //!
 //! ## Integration with serde
 //!
@@ -238,10 +267,12 @@ use syn::{Data, DeriveInput, parse_macro_input};
 
 mod asyncapi_attrs;
 mod asyncapi_spec_attrs;
+mod extensions;
 mod serde_attrs;
 
 use asyncapi_attrs::extract_asyncapi_meta;
 use asyncapi_spec_attrs::extract_asyncapi_spec_meta;
+use extensions::extensions_tokens;
 use serde_attrs::{
     apply_rename_all, extract_serde_rename, extract_serde_rename_all, extract_serde_tag,
 };
@@ -287,6 +318,7 @@ pub fn derive_to_asyncapi_message(input: TokenStream) -> TokenStream {
         triggers_binary: bool,
         mqtt: Option<crate::asyncapi_attrs::MqttMessageBindingsMeta>,
         tags: Vec<String>,
+        extensions: Vec<crate::extensions::ExtensionMeta>,
     }
 
     // Parse enum variants or struct
@@ -332,6 +364,7 @@ pub fn derive_to_asyncapi_message(input: TokenStream) -> TokenStream {
                     triggers_binary: asyncapi_meta.triggers_binary,
                     mqtt: asyncapi_meta.mqtt,
                     tags: asyncapi_meta.tags,
+                    extensions: asyncapi_meta.extensions,
                 });
             }
 
@@ -359,6 +392,7 @@ pub fn derive_to_asyncapi_message(input: TokenStream) -> TokenStream {
                 triggers_binary: asyncapi_meta.triggers_binary,
                 mqtt: asyncapi_meta.mqtt,
                 tags: asyncapi_meta.tags,
+                extensions: asyncapi_meta.extensions,
             }]
         }
         Data::Union(_) => {
@@ -424,6 +458,8 @@ pub fn derive_to_asyncapi_message(input: TokenStream) -> TokenStream {
             }
         }
     });
+
+    let message_extensions = messages.iter().map(|m| extensions_tokens(&m.extensions));
 
     let message_mqtt_bindings = messages.iter().map(|m| {
         if let Some(ref mqtt) = m.mqtt {
@@ -644,6 +680,9 @@ pub fn derive_to_asyncapi_message(input: TokenStream) -> TokenStream {
                     let content_types: &[Option<String>] = &[#(#message_content_types),*];
                     let bindings: &[Option<asyncapi_rust::MessageBindings>] = &[#(#message_mqtt_bindings),*];
                     let tags: &[Option<Vec<asyncapi_rust::TagRef>>] = &[#(#message_tags),*];
+                    let mut extensions: Vec<
+                        asyncapi_rust::indexmap::IndexMap<String, asyncapi_rust::serde_json::Value>,
+                    > = vec![#(#message_extensions),*];
 
                     let mut messages = Vec::with_capacity(names.len());
                     for i in 0..names.len() {
@@ -670,6 +709,7 @@ pub fn derive_to_asyncapi_message(input: TokenStream) -> TokenStream {
                             payload,
                             bindings: bindings[i].clone(),
                             tags: tags[i].clone(),
+                            extensions: std::mem::take(&mut extensions[i]),
                         });
                     }
                     messages
@@ -837,6 +877,8 @@ pub fn derive_asyncapi(input: TokenStream) -> TokenStream {
                         quote! { Some(vec![#(#examples.to_string()),*]) }
                     };
 
+                    let var_extensions = extensions_tokens(&var.extensions);
+
                     quote! {
                         server_variables.insert(
                             #var_name.to_string(),
@@ -845,6 +887,7 @@ pub fn derive_asyncapi(input: TokenStream) -> TokenStream {
                                 default: #var_default,
                                 enum_values: #var_enum,
                                 examples: #var_examples,
+                                extensions: #var_extensions,
                             }
                         );
                     }
@@ -970,6 +1013,8 @@ pub fn derive_asyncapi(input: TokenStream) -> TokenStream {
                 Err(err) => return err.to_compile_error(),
             };
 
+            let server_extensions = extensions_tokens(&server.extensions);
+
             quote! {
                 servers.insert(
                     #name.to_string(),
@@ -981,6 +1026,7 @@ pub fn derive_asyncapi(input: TokenStream) -> TokenStream {
                         variables: #variables,
                         bindings: #bindings,
                         tags: #server_tags,
+                        extensions: #server_extensions,
                     }
                 );
             }
@@ -1009,6 +1055,7 @@ pub fn derive_asyncapi(input: TokenStream) -> TokenStream {
             let title = optional_string(&channel.title);
             let summary = optional_string(&channel.summary);
             let description = optional_string(&channel.description);
+            let channel_extensions = extensions_tokens(&channel.extensions);
 
             // Generate channel parameters
             let parameters = if channel.parameters.is_empty() {
@@ -1044,6 +1091,8 @@ pub fn derive_asyncapi(input: TokenStream) -> TokenStream {
                         quote! { None }
                     };
 
+                    let param_extensions = extensions_tokens(&param.extensions);
+
                     quote! {
                         channel_parameters.insert(
                             #param_name.to_string(),
@@ -1053,6 +1102,7 @@ pub fn derive_asyncapi(input: TokenStream) -> TokenStream {
                                 enum_values: #param_enum,
                                 examples: #param_examples,
                                 location: #param_location,
+                                extensions: #param_extensions,
                             }
                         );
                     }
@@ -1136,6 +1186,7 @@ pub fn derive_asyncapi(input: TokenStream) -> TokenStream {
                         messages: #messages_field,
                         parameters: #parameters,
                         tags: #channel_tags,
+                        extensions: #channel_extensions,
                     }
                 );
             }
@@ -1178,6 +1229,7 @@ pub fn derive_asyncapi(input: TokenStream) -> TokenStream {
             let title = optional_string(&operation.title);
             let summary = optional_string(&operation.summary);
             let description = optional_string(&operation.description);
+            let operation_extensions = extensions_tokens(&operation.extensions);
 
             let operation_tags = match tag_refs(&operation.tags, &format!("operation '{}'", name)) {
                 Ok(tokens) => tokens,
@@ -1219,8 +1271,10 @@ pub fn derive_asyncapi(input: TokenStream) -> TokenStream {
             }
 
             let reply_field = if let Some(reply) = &operation.reply {
+                let reply_extensions = extensions_tokens(&reply.extensions);
                 let reply_address = if let Some(address) = &reply.address {
                     let location = &address.location;
+                    let address_extensions = extensions_tokens(&address.extensions);
                     let addr_desc = if let Some(d) = &address.description {
                         quote! { Some(#d.to_string()) }
                     } else {
@@ -1230,6 +1284,7 @@ pub fn derive_asyncapi(input: TokenStream) -> TokenStream {
                         Some(asyncapi_rust::OperationReplyAddress {
                             location: #location.to_string(),
                             description: #addr_desc,
+                            extensions: #address_extensions,
                         })
                     }
                 } else {
@@ -1287,6 +1342,7 @@ pub fn derive_asyncapi(input: TokenStream) -> TokenStream {
                         address: #reply_address,
                         channel: #reply_channel_field,
                         messages: #reply_messages_field,
+                        extensions: #reply_extensions,
                     })
                 }
             } else {
@@ -1416,6 +1472,7 @@ pub fn derive_asyncapi(input: TokenStream) -> TokenStream {
                         bindings: #bindings,
                         reply: #reply_field,
                         tags: #operation_tags,
+                        extensions: #operation_extensions,
                     }
                 );
             }
@@ -1457,12 +1514,14 @@ pub fn derive_asyncapi(input: TokenStream) -> TokenStream {
             } else {
                 quote! { None }
             };
+            let tag_extensions = extensions_tokens(&tag.extensions);
             quote! {
                 tags.insert(
                     #tag_name.to_string(),
                     asyncapi_rust::Tag {
                         name: #tag_name.to_string(),
                         description: #tag_description,
+                        extensions: #tag_extensions,
                     },
                 );
             }
@@ -1490,6 +1549,7 @@ pub fn derive_asyncapi(input: TokenStream) -> TokenStream {
                 messages: None,
                 schemas: None,
                 tags: #tags_code,
+                extensions: asyncapi_rust::indexmap::IndexMap::new(),
             })
         }
     } else {
@@ -1524,10 +1584,14 @@ pub fn derive_asyncapi(input: TokenStream) -> TokenStream {
                     messages: if messages.is_empty() { None } else { Some(messages) },
                     schemas: if schemas.is_empty() { None } else { Some(schemas) },
                     tags: #tags_code,
+                    extensions: asyncapi_rust::indexmap::IndexMap::new(),
                 })
             }
         }
     };
+
+    let root_extensions = extensions_tokens(&spec_meta.extensions);
+    let info_extensions = extensions_tokens(&spec_meta.info_extensions);
 
     let expanded = quote! {
         impl #name {
@@ -1543,11 +1607,13 @@ pub fn derive_asyncapi(input: TokenStream) -> TokenStream {
                         version: #version.to_string(),
                         description: #description,
                         tags: #info_tags,
+                        extensions: #info_extensions,
                     },
                     servers: #servers_code,
                     channels: #channels_code,
                     operations: #operations_code,
                     components: #components_code,
+                    extensions: #root_extensions,
                 }
             }
         }

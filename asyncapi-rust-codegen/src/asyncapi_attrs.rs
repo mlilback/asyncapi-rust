@@ -1,5 +1,6 @@
 //! Utilities for parsing asyncapi attributes
 
+use crate::extensions::{ExtensionMeta, parse_extensions_into};
 use syn::{Attribute, Path};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -38,6 +39,8 @@ pub struct AsyncApiMeta {
     /// `#[asyncapi_tag(...)]` declarations on the API struct.
     pub tags: Vec<String>,
     pub mqtt: Option<MqttMessageBindingsMeta>,
+    /// Specification extensions from `extensions("x-..." = ...)`
+    pub extensions: Vec<ExtensionMeta>,
 }
 
 fn parse_response_topic(expr: syn::Expr) -> Option<ResponseTopicMeta> {
@@ -90,6 +93,8 @@ pub fn extract_asyncapi_meta(attrs: &[Attribute]) -> syn::Result<AsyncApiMeta> {
                 let names: Punctuated<syn::LitStr, Token![,]> =
                     content.parse_terminated(|stream| stream.parse(), Token![,])?;
                 meta.tags = names.into_iter().map(|lit| lit.value()).collect();
+            } else if nested.path.is_ident("extensions") {
+                parse_extensions_into(&nested, &mut meta.extensions)?;
             } else if nested.path.is_ident("triggers_binary") {
                 // Flag attribute (no value)
                 meta.triggers_binary = true;

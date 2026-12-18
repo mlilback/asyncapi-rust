@@ -1,5 +1,6 @@
 //! Utilities for parsing asyncapi spec-level attributes
 
+use crate::extensions::{ExtensionMeta, parse_extensions_into};
 use syn::spanned::Spanned;
 use syn::{Attribute, LitStr, Path};
 
@@ -68,6 +69,7 @@ fn extract_tag_names(nested: &syn::meta::ParseNestedMeta) -> syn::Result<Vec<Str
 fn extract_tag_def(attr: &Attribute) -> syn::Result<TagMeta> {
     let mut name = None;
     let mut description = None;
+    let mut extensions = Vec::new();
 
     attr.parse_nested_meta(|nested| {
         if nested.path.is_ident("name") {
@@ -78,6 +80,8 @@ fn extract_tag_def(attr: &Attribute) -> syn::Result<TagMeta> {
             let value = nested.value()?;
             let s: LitStr = value.parse()?;
             description = Some(s.value());
+        } else if nested.path.is_ident("extensions") {
+            parse_extensions_into(&nested, &mut extensions)?;
         }
         Ok(())
     })?;
@@ -89,7 +93,11 @@ fn extract_tag_def(attr: &Attribute) -> syn::Result<TagMeta> {
         ));
     };
 
-    Ok(TagMeta { name, description })
+    Ok(TagMeta {
+        name,
+        description,
+        extensions,
+    })
 }
 
 /// AsyncAPI spec metadata extracted from attributes
@@ -106,6 +114,10 @@ pub struct AsyncApiSpecMeta {
     pub tag_defs: Vec<TagMeta>,
     /// Tag names referenced from #[asyncapi(tags = [...])] for info.tags
     pub tags: Vec<String>,
+    /// Extensions on the document root, from `extensions(...)`
+    pub extensions: Vec<ExtensionMeta>,
+    /// Extensions on the Info object, from `info_extensions(...)`
+    pub info_extensions: Vec<ExtensionMeta>,
 }
 
 /// A tag declared with `#[asyncapi_tag(name = "...", description = "...")]`
@@ -113,6 +125,8 @@ pub struct AsyncApiSpecMeta {
 pub struct TagMeta {
     pub name: String,
     pub description: Option<String>,
+    /// Specification extensions from `extensions("x-..." = ...)`
+    pub extensions: Vec<ExtensionMeta>,
 }
 
 /// Server metadata
@@ -126,6 +140,8 @@ pub struct ServerMeta {
     pub variables: Vec<ServerVariableMeta>,
     pub mqtt: Option<MqttServerBindingsMeta>,
     pub tags: Vec<String>,
+    /// Specification extensions from `extensions("x-..." = ...)`
+    pub extensions: Vec<ExtensionMeta>,
 }
 
 #[derive(Debug, Clone)]
@@ -161,6 +177,8 @@ pub struct ServerVariableMeta {
     pub default: Option<String>,
     pub enum_values: Vec<String>,
     pub examples: Vec<String>,
+    /// Specification extensions from `extensions("x-..." = ...)`
+    pub extensions: Vec<ExtensionMeta>,
 }
 
 /// Channel metadata
@@ -173,6 +191,8 @@ pub struct ChannelMeta {
     pub description: Option<String>,
     pub parameters: Vec<ParameterMeta>,
     pub tags: Vec<String>,
+    /// Specification extensions from `extensions("x-..." = ...)`
+    pub extensions: Vec<ExtensionMeta>,
 }
 
 /// Channel parameter metadata
@@ -184,6 +204,8 @@ pub struct ParameterMeta {
     pub enum_values: Vec<String>,
     pub examples: Vec<String>,
     pub location: Option<String>,
+    /// Specification extensions from `extensions("x-..." = ...)`
+    pub extensions: Vec<ExtensionMeta>,
 }
 
 /// Operation metadata
@@ -199,6 +221,8 @@ pub struct OperationMeta {
     pub mqtt: Option<OperationMqttBindingsMeta>,
     pub reply: Option<OperationReplyMeta>,
     pub tags: Vec<String>,
+    /// Specification extensions from `extensions("x-..." = ...)`
+    pub extensions: Vec<ExtensionMeta>,
 }
 
 /// Reply metadata from `reply(...)` inside `#[asyncapi_operation(...)]`
@@ -207,6 +231,8 @@ pub struct OperationReplyMeta {
     pub channel: Option<String>,
     pub address: Option<ReplyAddressMeta>,
     pub messages: Vec<Path>,
+    /// Specification extensions from `extensions("x-..." = ...)`
+    pub extensions: Vec<ExtensionMeta>,
 }
 
 /// Reply address metadata from `address(...)` inside `reply(...)`
@@ -214,6 +240,8 @@ pub struct OperationReplyMeta {
 pub struct ReplyAddressMeta {
     pub location: String,
     pub description: Option<String>,
+    /// Specification extensions from `extensions("x-..." = ...)`
+    pub extensions: Vec<ExtensionMeta>,
 }
 
 #[derive(Debug, Clone)]
@@ -263,6 +291,10 @@ pub fn extract_asyncapi_spec_meta(attrs: &[Attribute]) -> syn::Result<AsyncApiSp
                     meta.description = Some(s.value());
                 } else if nested.path.is_ident("tags") {
                     meta.tags = extract_tag_names(&nested)?;
+                } else if nested.path.is_ident("extensions") {
+                    parse_extensions_into(&nested, &mut meta.extensions)?;
+                } else if nested.path.is_ident("info_extensions") {
+                    parse_extensions_into(&nested, &mut meta.info_extensions)?;
                 }
                 Ok(())
             })?;
@@ -307,6 +339,7 @@ fn extract_message_types(attr: &Attribute) -> syn::Result<Vec<Path>> {
 
 /// Extract server metadata from `#[asyncapi_server(...)]` attribute
 fn extract_server(attr: &Attribute) -> syn::Result<Option<ServerMeta>> {
+    let mut extensions = Vec::new();
     let mut name = None;
     let mut tags = Vec::new();
     let mut host = None;
@@ -348,6 +381,8 @@ fn extract_server(attr: &Attribute) -> syn::Result<Option<ServerMeta>> {
             }
         } else if nested.path.is_ident("tags") {
             tags = extract_tag_names(&nested)?;
+        } else if nested.path.is_ident("extensions") {
+            parse_extensions_into(&nested, &mut extensions)?;
         }
         Ok(())
     })?;
@@ -365,6 +400,7 @@ fn extract_server(attr: &Attribute) -> syn::Result<Option<ServerMeta>> {
         variables,
         mqtt,
         tags,
+        extensions,
     }))
 }
 
@@ -462,6 +498,7 @@ fn extract_mqtt_server_bindings(
 fn extract_server_variable(
     nested: &syn::meta::ParseNestedMeta,
 ) -> syn::Result<Option<ServerVariableMeta>> {
+    let mut extensions = Vec::new();
     let mut name = None;
     let mut description = None;
     let mut default = None;
@@ -497,6 +534,8 @@ fn extract_server_variable(
             let values: syn::punctuated::Punctuated<syn::LitStr, syn::Token![,]> =
                 content.parse_terminated(|stream| stream.parse(), syn::Token![,])?;
             examples = values.iter().map(|lit| lit.value()).collect();
+        } else if inner.path.is_ident("extensions") {
+            parse_extensions_into(&inner, &mut extensions)?;
         }
         Ok(())
     })?;
@@ -510,11 +549,13 @@ fn extract_server_variable(
         default,
         enum_values,
         examples,
+        extensions,
     }))
 }
 
 /// Extract channel metadata from `#[asyncapi_channel(...)]` attribute
 fn extract_channel(attr: &Attribute) -> syn::Result<Option<ChannelMeta>> {
+    let mut extensions = Vec::new();
     let mut name = None;
     let mut tags = Vec::new();
     let mut address = None;
@@ -551,6 +592,8 @@ fn extract_channel(attr: &Attribute) -> syn::Result<Option<ChannelMeta>> {
             }
         } else if nested.path.is_ident("tags") {
             tags = extract_tag_names(&nested)?;
+        } else if nested.path.is_ident("extensions") {
+            parse_extensions_into(&nested, &mut extensions)?;
         }
         Ok(())
     })?;
@@ -567,6 +610,7 @@ fn extract_channel(attr: &Attribute) -> syn::Result<Option<ChannelMeta>> {
         description,
         parameters,
         tags,
+        extensions,
     }))
 }
 
@@ -574,6 +618,7 @@ fn extract_channel(attr: &Attribute) -> syn::Result<Option<ChannelMeta>> {
 fn extract_channel_parameter(
     nested: &syn::meta::ParseNestedMeta,
 ) -> syn::Result<Option<ParameterMeta>> {
+    let mut extensions = Vec::new();
     let mut name = None;
     let mut description = None;
     let mut default = None;
@@ -612,6 +657,8 @@ fn extract_channel_parameter(
             let value = inner.value()?;
             let s: syn::LitStr = value.parse()?;
             location = Some(s.value());
+        } else if inner.path.is_ident("extensions") {
+            parse_extensions_into(&inner, &mut extensions)?;
         }
         Ok(())
     })?;
@@ -626,6 +673,7 @@ fn extract_channel_parameter(
         enum_values,
         examples,
         location,
+        extensions,
     }))
 }
 
@@ -668,6 +716,7 @@ fn extract_mqtt_operation_bindings(
 
 /// Extract operation metadata from `#[asyncapi_operation(...)]` attribute
 fn extract_operation(attr: &Attribute) -> syn::Result<Option<OperationMeta>> {
+    let mut extensions = Vec::new();
     use syn::Token;
     use syn::punctuated::Punctuated;
 
@@ -724,6 +773,8 @@ fn extract_operation(attr: &Attribute) -> syn::Result<Option<OperationMeta>> {
             reply = Some(extract_operation_reply(&nested)?);
         } else if nested.path.is_ident("tags") {
             tags = extract_tag_names(&nested)?;
+        } else if nested.path.is_ident("extensions") {
+            parse_extensions_into(&nested, &mut extensions)?;
         }
         Ok(())
     })?;
@@ -743,6 +794,7 @@ fn extract_operation(attr: &Attribute) -> syn::Result<Option<OperationMeta>> {
         mqtt,
         reply,
         tags,
+        extensions,
     }))
 }
 
@@ -751,6 +803,7 @@ fn extract_operation(attr: &Attribute) -> syn::Result<Option<OperationMeta>> {
 /// Mirrors the AsyncAPI 3.0 Operation Reply Object:
 /// `reply(channel = "...", address(location = "...", description = "..."), messages = [Type, ...])`
 fn extract_operation_reply(nested: &syn::meta::ParseNestedMeta) -> syn::Result<OperationReplyMeta> {
+    let mut extensions = Vec::new();
     use syn::Token;
     use syn::punctuated::Punctuated;
 
@@ -775,6 +828,8 @@ fn extract_operation_reply(nested: &syn::meta::ParseNestedMeta) -> syn::Result<O
                 .into_iter()
                 .map(|ty| message_type_path(ty, "reply messages"))
                 .collect::<syn::Result<Vec<_>>>()?;
+        } else if inner.path.is_ident("extensions") {
+            parse_extensions_into(&inner, &mut extensions)?;
         }
         Ok(())
     })?;
@@ -792,11 +847,13 @@ fn extract_operation_reply(nested: &syn::meta::ParseNestedMeta) -> syn::Result<O
         channel,
         address,
         messages,
+        extensions,
     })
 }
 
 /// Extract `address(...)` from nested meta inside `reply(...)`
 fn extract_reply_address(nested: &syn::meta::ParseNestedMeta) -> syn::Result<ReplyAddressMeta> {
+    let mut extensions = Vec::new();
     let mut location = None;
     let mut description = None;
 
@@ -809,6 +866,8 @@ fn extract_reply_address(nested: &syn::meta::ParseNestedMeta) -> syn::Result<Rep
             let value = inner.value()?;
             let s: LitStr = value.parse()?;
             description = Some(s.value());
+        } else if inner.path.is_ident("extensions") {
+            parse_extensions_into(&inner, &mut extensions)?;
         }
         Ok(())
     })?;
@@ -823,6 +882,7 @@ fn extract_reply_address(nested: &syn::meta::ParseNestedMeta) -> syn::Result<Rep
     Ok(ReplyAddressMeta {
         location,
         description,
+        extensions,
     })
 }
 

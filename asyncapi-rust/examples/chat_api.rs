@@ -212,7 +212,7 @@ fn build_asyncapi_spec(messages: Vec<Message>) -> AsyncApiSpec {
     let components = Components {
         messages: Some(component_messages),
         schemas: None,
-        tags: None,
+        ..Default::default()
     };
 
     // Build the complete spec
@@ -231,5 +231,6 @@ fn build_asyncapi_spec(messages: Vec<Message>) -> AsyncApiSpec {
         channels: Some(channels),
         operations: Some(operations),
         components: Some(components),
+        ..Default::default()
     }
 }

@@ -41,6 +41,7 @@
 //!     channels: None,
 //!     operations: None,
 //!     components: None,
+//!     ..Default::default()
 //! };
 //!
 //! // Serialize to JSON
@@ -52,6 +53,35 @@
 
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
+
+/// Serde helpers for the `extensions` field carried by spec objects.
+///
+/// The field is flattened into its parent object, so on input it would
+/// otherwise collect every key the struct doesn't name. Both directions keep
+/// only `x-` keys, which is all the spec permits there.
+mod extensions {
+    use indexmap::IndexMap;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    fn is_extension(key: &str) -> bool {
+        key.starts_with("x-")
+    }
+
+    pub fn serialize<S: Serializer>(
+        map: &IndexMap<String, serde_json::Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(map.iter().filter(|(key, _)| is_extension(key)))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<IndexMap<String, serde_json::Value>, D::Error> {
+        let mut map = IndexMap::<String, serde_json::Value>::deserialize(deserializer)?;
+        map.retain(|key, _| is_extension(key));
+        Ok(map)
+    }
+}
 
 /// AsyncAPI 3.0 Specification
 ///
@@ -77,6 +107,7 @@ use serde::{Deserialize, Serialize};
 ///     channels: None,
 ///     operations: None,
 ///     components: None,
+///     ..Default::default()
 /// };
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,6 +133,19 @@ pub struct AsyncApiSpec {
     /// Reusable components (messages, schemas, etc.)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub components: Option<Components>,
+
+    /// Specification extensions: `x-` fields, emitted inline on this object
+    ///
+    /// Only keys starting with `x-` are serialized or deserialized; any other
+    /// key is skipped so it can never collide with a field the spec defines.
+    #[serde(
+        flatten,
+        default,
+        serialize_with = "crate::extensions::serialize",
+        deserialize_with = "crate::extensions::deserialize",
+        skip_serializing_if = "IndexMap::is_empty"
+    )]
+    pub extensions: IndexMap<String, serde_json::Value>,
 }
 
 /// API information object
@@ -130,6 +174,19 @@ pub struct Info {
     /// Tags categorizing the document as a whole
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub tags: Option<Vec<TagRef>>,
+
+    /// Specification extensions: `x-` fields, emitted inline on this object
+    ///
+    /// Only keys starting with `x-` are serialized or deserialized; any other
+    /// key is skipped so it can never collide with a field the spec defines.
+    #[serde(
+        flatten,
+        default,
+        serialize_with = "crate::extensions::serialize",
+        deserialize_with = "crate::extensions::deserialize",
+        skip_serializing_if = "IndexMap::is_empty"
+    )]
+    pub extensions: IndexMap<String, serde_json::Value>,
 }
 
 /// Server connection information
@@ -149,6 +206,7 @@ pub struct Info {
 ///     default: None,
 ///     enum_values: None,
 ///     examples: Some(vec!["12".to_string(), "13".to_string()]),
+///     ..Default::default()
 /// });
 ///
 /// let server = Server {
@@ -199,6 +257,19 @@ pub struct Server {
     /// Tags categorizing this server
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub tags: Option<Vec<TagRef>>,
+
+    /// Specification extensions: `x-` fields, emitted inline on this object
+    ///
+    /// Only keys starting with `x-` are serialized or deserialized; any other
+    /// key is skipped so it can never collide with a field the spec defines.
+    #[serde(
+        flatten,
+        default,
+        serialize_with = "crate::extensions::serialize",
+        deserialize_with = "crate::extensions::deserialize",
+        skip_serializing_if = "IndexMap::is_empty"
+    )]
+    pub extensions: IndexMap<String, serde_json::Value>,
 }
 
 /// Protocol specific server bindings
@@ -286,9 +357,10 @@ pub struct MqttServerBindings {
 ///     default: None,
 ///     enum_values: None,
 ///     examples: Some(vec!["12".to_string(), "13".to_string()]),
+///     ..Default::default()
 /// };
 /// ```
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ServerVariable {
     /// Variable description
     ///
@@ -313,6 +385,19 @@ pub struct ServerVariable {
     /// A list of example values for documentation purposes
     #[serde(skip_serializing_if = "Option::is_none")]
     pub examples: Option<Vec<String>>,
+
+    /// Specification extensions: `x-` fields, emitted inline on this object
+    ///
+    /// Only keys starting with `x-` are serialized or deserialized; any other
+    /// key is skipped so it can never collide with a field the spec defines.
+    #[serde(
+        flatten,
+        default,
+        serialize_with = "crate::extensions::serialize",
+        deserialize_with = "crate::extensions::deserialize",
+        skip_serializing_if = "IndexMap::is_empty"
+    )]
+    pub extensions: IndexMap<String, serde_json::Value>,
 }
 
 /// Communication channel
@@ -334,6 +419,7 @@ pub struct ServerVariable {
 ///     enum_values: None,
 ///     examples: Some(vec!["42".to_string(), "100".to_string()]),
 ///     location: None,
+///     ..Default::default()
 /// });
 ///
 /// let channel = Channel {
@@ -390,6 +476,19 @@ pub struct Channel {
     /// Tags categorizing this channel
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub tags: Option<Vec<TagRef>>,
+
+    /// Specification extensions: `x-` fields, emitted inline on this object
+    ///
+    /// Only keys starting with `x-` are serialized or deserialized; any other
+    /// key is skipped so it can never collide with a field the spec defines.
+    #[serde(
+        flatten,
+        default,
+        serialize_with = "crate::extensions::serialize",
+        deserialize_with = "crate::extensions::deserialize",
+        skip_serializing_if = "IndexMap::is_empty"
+    )]
+    pub extensions: IndexMap<String, serde_json::Value>,
 }
 
 /// Channel parameter definition
@@ -411,9 +510,10 @@ pub struct Channel {
 ///     enum_values: None,
 ///     examples: Some(vec!["42".to_string(), "100".to_string()]),
 ///     location: None,
+///     ..Default::default()
 /// };
 /// ```
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Parameter {
     /// Human-readable description of what this parameter represents
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -436,6 +536,19 @@ pub struct Parameter {
     /// See <https://www.asyncapi.com/docs/reference/specification/v3.0.0#runtimeExpression>
     #[serde(skip_serializing_if = "Option::is_none")]
     pub location: Option<String>,
+
+    /// Specification extensions: `x-` fields, emitted inline on this object
+    ///
+    /// Only keys starting with `x-` are serialized or deserialized; any other
+    /// key is skipped so it can never collide with a field the spec defines.
+    #[serde(
+        flatten,
+        default,
+        serialize_with = "crate::extensions::serialize",
+        deserialize_with = "crate::extensions::deserialize",
+        skip_serializing_if = "IndexMap::is_empty"
+    )]
+    pub extensions: IndexMap<String, serde_json::Value>,
 }
 
 /// Reference to a message definition
@@ -567,6 +680,19 @@ pub struct Message {
     /// Tags categorizing this message
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub tags: Option<Vec<TagRef>>,
+
+    /// Specification extensions: `x-` fields, emitted inline on this object
+    ///
+    /// Only keys starting with `x-` are serialized or deserialized; any other
+    /// key is skipped so it can never collide with a field the spec defines.
+    #[serde(
+        flatten,
+        default,
+        serialize_with = "crate::extensions::serialize",
+        deserialize_with = "crate::extensions::deserialize",
+        skip_serializing_if = "IndexMap::is_empty"
+    )]
+    pub extensions: IndexMap<String, serde_json::Value>,
 }
 
 /// Protocol specific message bindings
@@ -683,6 +809,19 @@ pub struct Operation {
     /// Tags categorizing this operation
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub tags: Option<Vec<TagRef>>,
+
+    /// Specification extensions: `x-` fields, emitted inline on this object
+    ///
+    /// Only keys starting with `x-` are serialized or deserialized; any other
+    /// key is skipped so it can never collide with a field the spec defines.
+    #[serde(
+        flatten,
+        default,
+        serialize_with = "crate::extensions::serialize",
+        deserialize_with = "crate::extensions::deserialize",
+        skip_serializing_if = "IndexMap::is_empty"
+    )]
+    pub extensions: IndexMap<String, serde_json::Value>,
 }
 
 /// Reply definition for a request/reply operation
@@ -705,8 +844,10 @@ pub struct Operation {
 ///     address: Some(OperationReplyAddress {
 ///         location: "$message.header#/replyTo".to_string(),
 ///         description: Some("Runtime reply destination".to_string()),
+///         ..Default::default()
 ///     }),
 ///     messages: None,
+///     ..Default::default()
 /// };
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -726,6 +867,19 @@ pub struct OperationReply {
     /// Per the specification these must reference messages of the reply channel.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub messages: Option<Vec<MessageRef>>,
+
+    /// Specification extensions: `x-` fields, emitted inline on this object
+    ///
+    /// Only keys starting with `x-` are serialized or deserialized; any other
+    /// key is skipped so it can never collide with a field the spec defines.
+    #[serde(
+        flatten,
+        default,
+        serialize_with = "crate::extensions::serialize",
+        deserialize_with = "crate::extensions::deserialize",
+        skip_serializing_if = "IndexMap::is_empty"
+    )]
+    pub extensions: IndexMap<String, serde_json::Value>,
 }
 
 /// Runtime expression identifying where a reply should be sent
@@ -741,6 +895,19 @@ pub struct OperationReplyAddress {
     /// Human-readable description of the address
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+
+    /// Specification extensions: `x-` fields, emitted inline on this object
+    ///
+    /// Only keys starting with `x-` are serialized or deserialized; any other
+    /// key is skipped so it can never collide with a field the spec defines.
+    #[serde(
+        flatten,
+        default,
+        serialize_with = "crate::extensions::serialize",
+        deserialize_with = "crate::extensions::deserialize",
+        skip_serializing_if = "IndexMap::is_empty"
+    )]
+    pub extensions: IndexMap<String, serde_json::Value>,
 }
 
 /// Protocol specific operation bindings
@@ -795,7 +962,7 @@ pub struct ChannelRef {
 }
 
 /// Reusable components
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Components {
     /// Message definitions
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -811,6 +978,19 @@ pub struct Components {
     /// operations, and messages as `#/components/tags/{name}`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tags: Option<IndexMap<String, Tag>>,
+
+    /// Specification extensions: `x-` fields, emitted inline on this object
+    ///
+    /// Only keys starting with `x-` are serialized or deserialized; any other
+    /// key is skipped so it can never collide with a field the spec defines.
+    #[serde(
+        flatten,
+        default,
+        serialize_with = "crate::extensions::serialize",
+        deserialize_with = "crate::extensions::deserialize",
+        skip_serializing_if = "IndexMap::is_empty"
+    )]
+    pub extensions: IndexMap<String, serde_json::Value>,
 }
 
 /// A tag used to categorize parts of the document
@@ -826,6 +1006,19 @@ pub struct Tag {
     /// Human-readable description of the tag
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+
+    /// Specification extensions: `x-` fields, emitted inline on this object
+    ///
+    /// Only keys starting with `x-` are serialized or deserialized; any other
+    /// key is skipped so it can never collide with a field the spec defines.
+    #[serde(
+        flatten,
+        default,
+        serialize_with = "crate::extensions::serialize",
+        deserialize_with = "crate::extensions::deserialize",
+        skip_serializing_if = "IndexMap::is_empty"
+    )]
+    pub extensions: IndexMap<String, serde_json::Value>,
 }
 
 /// A tag reference, or an inline tag definition
@@ -846,6 +1039,7 @@ pub struct Tag {
 /// let inline = TagRef::Inline(Tag {
 ///     name: "chat".to_string(),
 ///     description: Some("Chat room messaging".to_string()),
+///     ..Default::default()
 /// });
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1116,11 +1310,13 @@ impl Default for AsyncApiSpec {
                 version: "1.0.0".to_string(),
                 description: None,
                 tags: None,
+                extensions: IndexMap::new(),
             },
             servers: None,
             channels: None,
             operations: None,
             components: None,
+            extensions: IndexMap::new(),
         }
     }
 }

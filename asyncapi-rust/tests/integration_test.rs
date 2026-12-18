@@ -1520,3 +1520,143 @@ fn test_channel_and_operation_titles_and_summaries() {
     );
     assert!(json["channels"]["chat"].get("description").is_none());
 }
+
+#[test]
+fn test_specification_extensions_on_every_attribute() {
+    // #13: `extensions(...)` puts `x-` fields on each object the derives emit.
+    const MAX_ROOMS: u32 = 50;
+
+    #[derive(Serialize, Deserialize, JsonSchema, ToAsyncApiMessage)]
+    #[serde(tag = "type")]
+    pub enum ExtMsg {
+        #[asyncapi(extensions("x-deprecated-in" = "2.0", "x-sample" = { "type": "Ping" }))]
+        Ping,
+        Pong,
+    }
+
+    #[derive(Serialize, Deserialize, JsonSchema, ToAsyncApiMessage)]
+    #[asyncapi(extensions("x-struct" = true))]
+    pub struct ExtReply {
+        ok: bool,
+    }
+
+    #[derive(AsyncApi)]
+    #[asyncapi(
+        title = "Ext API",
+        version = "1.0.0",
+        extensions("x-root" = "doc", "x-limits" = { "rooms": MAX_ROOMS, "burst": [1, 2] }),
+        info_extensions("x-logo" = { "url": "https://example.com/logo.png" })
+    )]
+    #[asyncapi_tag(name = "chat", extensions("x-tag" = 1))]
+    #[asyncapi_server(
+        name = "prod",
+        host = "chat.example.com",
+        protocol = "wss",
+        variable(name = "region", default = "us", extensions("x-var" = "v")),
+        extensions("x-server" = null)
+    )]
+    #[asyncapi_channel(
+        name = "chat",
+        address = "/chat/{room}",
+        parameter(name = "room", extensions("x-param" = -1)),
+        extensions("x-channel" = 2.5)
+    )]
+    #[asyncapi_channel(name = "replies", address = "/replies")]
+    #[asyncapi_operation(
+        name = "send",
+        action = "send",
+        channel = "chat",
+        messages = [ExtMsg],
+        reply(
+            channel = "replies",
+            address(location = "$message.header#/replyTo", extensions("x-address" = "a")),
+            messages = [ExtReply],
+            extensions("x-reply" = "r")
+        ),
+        extensions("x-operation" = ["a", "b"])
+    )]
+    struct ExtApi;
+
+    let json = serde_json::to_value(ExtApi::asyncapi_spec()).unwrap();
+
+    assert_eq!(json["x-root"], "doc");
+    assert_eq!(
+        json["x-limits"],
+        serde_json::json!({ "rooms": 50, "burst": [1, 2] })
+    );
+    assert_eq!(
+        json["info"]["x-logo"]["url"],
+        "https://example.com/logo.png"
+    );
+    assert_eq!(json["components"]["tags"]["chat"]["x-tag"], 1);
+    assert_eq!(json["servers"]["prod"]["x-server"], serde_json::Value::Null);
+    assert!(json["servers"]["prod"].get("x-server").is_some());
+    assert_eq!(json["servers"]["prod"]["variables"]["region"]["x-var"], "v");
+    assert_eq!(json["channels"]["chat"]["x-channel"], 2.5);
+    assert_eq!(
+        json["channels"]["chat"]["parameters"]["room"]["x-param"],
+        -1
+    );
+    assert!(json["channels"]["replies"].get("x-channel").is_none());
+
+    let op = &json["operations"]["send"];
+    assert_eq!(op["x-operation"], serde_json::json!(["a", "b"]));
+    assert_eq!(op["reply"]["x-reply"], "r");
+    assert_eq!(op["reply"]["address"]["x-address"], "a");
+
+    let messages = &json["components"]["messages"];
+    assert_eq!(messages["Ping"]["x-deprecated-in"], "2.0");
+    assert_eq!(messages["Ping"]["x-sample"]["type"], "Ping");
+    assert!(messages["Pong"].get("x-deprecated-in").is_none());
+    assert_eq!(messages["ExtReply"]["x-struct"], true);
+
+    // Unset extensions add nothing to the document
+    assert!(
+        json["channels"]["replies"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .all(|key| !key.starts_with("x-"))
+    );
+}
+
+#[test]
+fn test_specification_extensions_serde_keeps_only_x_keys() {
+    use asyncapi_rust::Channel;
+
+    // Deserializing: x- keys are collected, unknown non-x keys are dropped
+    let channel: Channel = serde_json::from_value(serde_json::json!({
+        "address": "/chat",
+        "x-owner": "chat-team",
+        "x-limits": { "rate": 10 },
+        "notInTheSpec": true
+    }))
+    .unwrap();
+    assert_eq!(channel.address.as_deref(), Some("/chat"));
+    assert_eq!(channel.extensions.len(), 2);
+    assert_eq!(channel.extensions["x-owner"], "chat-team");
+    assert!(!channel.extensions.contains_key("notInTheSpec"));
+
+    // Serializing: a non-x key set in code is skipped rather than colliding
+    // with a real field
+    let mut channel = channel;
+    channel
+        .extensions
+        .insert("address".to_string(), serde_json::json!("/shadowed"));
+    let json = serde_json::to_value(&channel).unwrap();
+    assert_eq!(json["address"], "/chat");
+    assert_eq!(json["x-owner"], "chat-team");
+
+    // Round trip of a whole document keeps extensions at every level
+    let spec: asyncapi_rust::AsyncApiSpec = serde_json::from_value(serde_json::json!({
+        "asyncapi": "3.0.0",
+        "x-root": 1,
+        "info": { "title": "T", "version": "1", "x-info": 2 },
+        "channels": { "c": { "address": "/c", "x-c": 3 } }
+    }))
+    .unwrap();
+    let back = serde_json::to_value(&spec).unwrap();
+    assert_eq!(back["x-root"], 1);
+    assert_eq!(back["info"]["x-info"], 2);
+    assert_eq!(back["channels"]["c"]["x-c"], 3);
+}

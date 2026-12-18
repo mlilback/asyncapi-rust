@@ -22,6 +22,7 @@ Generate AsyncAPI documentation directly from your Rust code using procedural ma
   - [Message Naming and Disambiguation](#message-naming-and-disambiguation)
   - [Request/Reply Operations](#requestreply-operations)
   - [Tags](#tags)
+  - [Specification Extensions](#specification-extensions)
 - [Examples](#examples)
 - [Motivation](#motivation)
 - [Comparison: Manual vs Generated](#comparison-manual-vs-generated)
@@ -46,12 +47,13 @@ Generate AsyncAPI documentation directly from your Rust code using procedural ma
 - 📦 **Binary protocols**: Support for mixed text/binary WebSocket messages (Arrow IPC, Protobuf, etc.)
 - 🔌 **Protocol bindings**: MQTT server, operation, and message bindings (more protocols planned)
 - 🏷️ **Tags**: Declare once, reference from servers, channels, operations, and messages
+- 🧩 **Specification extensions**: Add `x-` fields to any generated object
 
 ## Migrating from 0.5.x
 
-**New in 0.6.0:** request/reply operations, tags, channel and operation descriptions, and a fix for tag discriminants on newtype enum variants.
+**New in 0.6.0:** request/reply operations, tags, specification extensions (`x-` fields), titles, summaries and descriptions on channels and operations, and fixes for tag discriminants on newtype enum variants and for container `rename_all` on tagged enums.
 
-`Channel` gained a `description` field, and `Operation` gained `description` and `reply`. Both are `Option<_>`, and `Channel` now derives `Default` (as `Operation` already did), so deserialization, `..Default::default()`, and read-only access compile unchanged. **If you construct `Channel` or `Operation` with an explicit struct literal**, add the new fields or use the spread:
+`Channel` gained `title`, `summary` and `description` fields, and `Operation` gained those three plus `reply`. All are `Option<_>`, and `Channel` now derives `Default` (as `Operation` already did), so deserialization, `..Default::default()`, and read-only access compile unchanged. **If you construct `Channel` or `Operation` with an explicit struct literal**, add the new fields or use the spread:
 
 ```rust
 let channel = asyncapi_rust::Channel {
@@ -64,9 +66,13 @@ let channel = asyncapi_rust::Channel {
 
 Tags add a `tags` field to `Info`, `Server`, `Channel`, `Operation`, and `Message`, and a `tags` field to `Components`. `Info` now derives `Default` for the same reason. All are `Option<_>` with `#[serde(default)]`, so only explicit struct literals need updating.
 
+Specification extensions add an `extensions: IndexMap<String, serde_json::Value>` field to `AsyncApiSpec`, `Info`, `Server`, `ServerVariable`, `Channel`, `Parameter`, `Message`, `Operation`, `OperationReply`, `OperationReplyAddress`, `Components`, and `Tag`. `ServerVariable`, `Parameter`, and `Components` now derive `Default`, so every one of these can take `..Default::default()`. On deserialization the field collects the object's `x-` keys; other unrecognized keys are still dropped.
+
 `description` on `#[asyncapi_channel(...)]` and `#[asyncapi_operation(...)]` was previously accepted and silently discarded; it is now emitted. If you had descriptions on those attributes, they will start appearing in the generated document.
 
 Generated payload schemas for **internally-tagged newtype enum variants** now carry their tag discriminant. Previously a variant like `UserJoin(UserJoin)` produced a bare `{"$ref": "..."}`, omitting the `"type": {"const": "user.join"}` that serde actually puts on the wire; it now emits the `$ref` alongside the tag property, as JSON Schema 2020-12 allows. Consumers validating against the old schema were accepting messages without checking the discriminant.
+
+Internally tagged enums now honor a container-level `#[serde(rename_all = "...")]` when matching each variant to its payload schema. Previously a variant like `NextTrack` under `rename_all = "snake_case"` missed its `next_track` schema, and its message payload fell back to the whole enum's `oneOf`.
 
 ## Migrating from 0.4.x
 
@@ -365,6 +371,46 @@ error: unknown tag "chatt" on operation 'sendChatMessage'; declare it with #[asy
 ```
 
 Tags on messages are the one exception: `ToAsyncApiMessage` can't see the API struct's declarations, so those names are emitted without validation.
+
+### Specification Extensions
+
+AsyncAPI lets most objects carry extra fields whose names start with `x-`. Add them with `extensions(...)` on any of the attributes, including the nested `variable(...)`, `parameter(...)`, `reply(...)`, and `address(...)`. `#[asyncapi(...)]` on the API struct takes `extensions(...)` for the document root and `info_extensions(...)` for `info`:
+
+```rust
+const MAX_ROOMS: u32 = 50;
+
+#[derive(AsyncApi)]
+#[asyncapi(
+    title = "Chat API",
+    version = "1.0.0",
+    info_extensions("x-logo" = { "url": "https://example.com/logo.png" })
+)]
+#[asyncapi_channel(
+    name = "chat",
+    address = "/ws/chat",
+    extensions("x-owner" = "chat-team", "x-limits" = { "rooms": MAX_ROOMS })
+)]
+struct ChatApi;
+
+#[derive(Serialize, Deserialize, JsonSchema, ToAsyncApiMessage)]
+#[serde(tag = "type")]
+pub enum ChatMessage {
+    #[asyncapi(extensions("x-deprecated-in" = "2.0"))]
+    LegacyPing,
+}
+```
+
+Each value is passed to `serde_json::json!`, so it can be a JSON literal, an inline object or array, or a Rust expression such as `MAX_ROOMS`. The fields appear inline on the object:
+
+```json
+{
+  "channels": {
+    "chat": { "address": "/ws/chat", "x-owner": "chat-team", "x-limits": { "rooms": 50 } }
+  }
+}
+```
+
+A key that doesn't start with `x-`, or a key repeated on the same object, is a compile error. The `extensions` map on the model types holds the same fields for code that builds or reads a spec directly, and only its `x-` keys are serialized.
 
 ## Examples
 
