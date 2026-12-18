@@ -12,6 +12,7 @@ Generate AsyncAPI documentation directly from your Rust code using procedural ma
 ## Table of Contents
 
 - [Features](#features)
+- [Migrating from 0.6.x](#migrating-from-06x)
 - [Migrating from 0.5.x](#migrating-from-05x)
 - [Migrating from 0.4.x](#migrating-from-04x)
 - [Migrating from 0.3.x](#migrating-from-03x)
@@ -23,6 +24,7 @@ Generate AsyncAPI documentation directly from your Rust code using procedural ma
   - [Request/Reply Operations](#requestreply-operations)
   - [Tags](#tags)
   - [Specification Extensions](#specification-extensions)
+  - [Security](#security)
 - [Examples](#examples)
 - [Motivation](#motivation)
 - [Comparison: Manual vs Generated](#comparison-manual-vs-generated)
@@ -48,6 +50,13 @@ Generate AsyncAPI documentation directly from your Rust code using procedural ma
 - 🔌 **Protocol bindings**: MQTT server, operation, and message bindings (more protocols planned)
 - 🏷️ **Tags**: Declare once, reference from servers, channels, operations, and messages
 - 🧩 **Specification extensions**: Add `x-` fields to any generated object
+- 🔐 **Security schemes**: API keys, HTTP auth, OAuth2, OpenID Connect and SASL, checked at compile time
+
+## Migrating from 0.6.x
+
+**New in 0.7.0:** security schemes.
+
+`Server` and `Operation` gained a `security` field, and `Components` gained `security_schemes`. All are `Option<_>`, and all three types derive `Default`, so only exhaustive struct literals need updating; add `..Default::default()`. The new model types are `SecurityScheme`, `SecuritySchemeRef`, `SecuritySchemeType`, `SecuritySchemeLocation`, `OAuthFlows` and `OAuthFlow`.
 
 ## Migrating from 0.5.x
 
@@ -414,6 +423,69 @@ Each value is passed to `serde_json::json!`, so it can be a JSON literal, an inl
 
 A key that doesn't start with `x-`, or a key repeated on the same object, is a compile error. The `extensions` map on the model types holds the same fields for code that builds or reads a spec directly, and only its `x-` keys are serialized.
 
+### Security
+
+Declare each security scheme once with `#[asyncapi_security_scheme(...)]`, then reference it by name from servers and operations:
+
+```rust
+#[derive(AsyncApi)]
+#[asyncapi(title = "Chat API", version = "1.0.0")]
+#[asyncapi_security_scheme(name = "apiKey", type = "httpApiKey", param_name = "X-API-Key", in = "header")]
+#[asyncapi_security_scheme(name = "session", type = "http", scheme = "bearer", bearer_format = "JWT")]
+#[asyncapi_security_scheme(
+    name = "adminOAuth",
+    type = "oauth2",
+    flows(authorization_code(
+        authorization_url = "https://auth.example.com/authorize",
+        token_url = "https://auth.example.com/token",
+        available_scopes("rooms:admin" = "Open and close rooms")
+    )),
+    scopes = ["rooms:admin"]
+)]
+#[asyncapi_server(name = "production", host = "api.example.com", protocol = "wss", security = ["apiKey", "session"])]
+#[asyncapi_channel(name = "admin", address = "/ws/admin")]
+#[asyncapi_operation(
+    name = "closeRoom",
+    action = "send",
+    channel = "admin",
+    messages = [AdminMessage],
+    security = ["adminOAuth"]
+)]
+struct ChatApi;
+```
+
+Each scheme becomes an entry in `components.securitySchemes`, and each use site emits a `$ref`:
+
+```json
+{
+  "servers": {
+    "production": {
+      "security": [
+        { "$ref": "#/components/securitySchemes/apiKey" },
+        { "$ref": "#/components/securitySchemes/session" }
+      ]
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "apiKey": { "type": "httpApiKey", "name": "X-API-Key", "in": "header" }
+    }
+  }
+}
+```
+
+The attribute uses the spec's field names, with one exception: the spec's `name` (the header, query or cookie parameter) is `param_name`, because `name` identifies the scheme. All thirteen AsyncAPI 3.0 scheme types are supported.
+
+These are checked at compile time:
+
+- a field the scheme's `type` requires is missing, or a field doesn't apply to that `type`
+- an `in` value isn't valid for the type
+- an OAuth2 flow is missing the URL its kind requires
+- a needed scope isn't offered by any flow
+- `security = [...]` names a scheme that was never declared
+
+The schemes in one `security` list are alternatives: any one of them authorizes the connection or operation. Operation security adds to server security; where both apply, both must be satisfied. See [`examples/security.rs`](asyncapi-rust/examples/security.rs).
+
 ## Examples
 
 See working examples in the `examples/` directory:
@@ -425,6 +497,7 @@ See working examples in the `examples/` directory:
 - **`mqtt_bindings.rs`** - MQTT server, operation, and message protocol bindings
 - **`request_reply.rs`** - Request/reply operations with `reply(...)`
 - **`tags.rs`** - Reusable tags on servers, channels, operations, and messages
+- **`security.rs`** - Security schemes on servers and operations
 - **`asyncapi_derive.rs`** - Using `#[derive(AsyncApi)]` for specs
 - **`full_asyncapi_derive.rs`** - Complete spec with servers, channels, operations
 - **`generate_spec_file.rs`** - Generating specification files

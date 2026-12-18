@@ -258,6 +258,13 @@ pub struct Server {
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub tags: Option<Vec<TagRef>>,
 
+    /// Security schemes that can be used to connect to this server
+    ///
+    /// These are alternatives: satisfying any one of them authorizes a
+    /// connection.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub security: Option<Vec<SecuritySchemeRef>>,
+
     /// Specification extensions: `x-` fields, emitted inline on this object
     ///
     /// Only keys starting with `x-` are serialized or deserialized; any other
@@ -810,6 +817,14 @@ pub struct Operation {
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub tags: Option<Vec<TagRef>>,
 
+    /// Security schemes associated with this operation
+    ///
+    /// These are alternatives: satisfying any one of them authorizes the
+    /// operation. Where server security also applies, it must be satisfied
+    /// as well; operation security adds to it rather than replacing it.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub security: Option<Vec<SecuritySchemeRef>>,
+
     /// Specification extensions: `x-` fields, emitted inline on this object
     ///
     /// Only keys starting with `x-` are serialized or deserialized; any other
@@ -979,6 +994,17 @@ pub struct Components {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tags: Option<IndexMap<String, Tag>>,
 
+    /// Reusable security schemes, keyed by name
+    ///
+    /// Servers and operations reference these with
+    /// `#/components/securitySchemes/{name}`.
+    #[serde(
+        rename = "securitySchemes",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    pub security_schemes: Option<IndexMap<String, SecuritySchemeRef>>,
+
     /// Specification extensions: `x-` fields, emitted inline on this object
     ///
     /// Only keys starting with `x-` are serialized or deserialized; any other
@@ -1055,6 +1081,235 @@ pub enum TagRef {
     },
     /// Inline tag definition
     Inline(Tag),
+}
+
+/// A security scheme reference, or an inline security scheme
+///
+/// The `AsyncApi` derive always emits [`SecuritySchemeRef::Reference`] pointing
+/// into `components.securitySchemes`; [`SecuritySchemeRef::Inline`] exists so
+/// hand-built specifications can attach a one-off scheme without declaring it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SecuritySchemeRef {
+    /// Reference to a security scheme in the components section
+    ///
+    /// Format: "#/components/securitySchemes/{schemeName}"
+    Reference {
+        /// $ref path
+        #[serde(rename = "$ref")]
+        reference: String,
+    },
+    /// Inline security scheme definition
+    Inline(Box<SecurityScheme>),
+}
+
+/// A security scheme, as defined by the AsyncAPI 3.0 Security Scheme Object
+///
+/// Which optional fields are required depends on [`SecurityScheme::scheme_type`]:
+///
+/// | type | required fields |
+/// |---|---|
+/// | `httpApiKey` | `name`, `location` (`query`, `header` or `cookie`) |
+/// | `apiKey` | `location` (`user` or `password`) |
+/// | `http` | `scheme` (and optionally `bearer_format`) |
+/// | `oauth2` | `flows` (and optionally `scopes`) |
+/// | `openIdConnect` | `open_id_connect_url` (and optionally `scopes`) |
+///
+/// The other types need only `scheme_type`.
+///
+/// # Example
+///
+/// ```rust
+/// use asyncapi_rust_models::{SecurityScheme, SecuritySchemeLocation, SecuritySchemeType};
+///
+/// let api_key = SecurityScheme {
+///     scheme_type: SecuritySchemeType::HttpApiKey,
+///     name: Some("X-API-Key".to_string()),
+///     location: Some(SecuritySchemeLocation::Header),
+///     ..Default::default()
+/// };
+///
+/// let json = serde_json::to_value(&api_key).unwrap();
+/// assert_eq!(json["type"], "httpApiKey");
+/// assert_eq!(json["in"], "header");
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SecurityScheme {
+    /// The type of the security scheme
+    #[serde(rename = "type")]
+    pub scheme_type: SecuritySchemeType,
+
+    /// A short description of the security scheme
+    ///
+    /// CommonMark syntax can be used.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+
+    /// Name of the header, query or cookie parameter (`httpApiKey` only)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+
+    /// Where the API key is carried (`apiKey` and `httpApiKey`)
+    #[serde(rename = "in", skip_serializing_if = "Option::is_none")]
+    pub location: Option<SecuritySchemeLocation>,
+
+    /// HTTP Authorization scheme, as in RFC 7235 (`http` only)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scheme: Option<String>,
+
+    /// Hint for how a bearer token is formatted (`http` with scheme `bearer`)
+    #[serde(rename = "bearerFormat", skip_serializing_if = "Option::is_none")]
+    pub bearer_format: Option<String>,
+
+    /// Supported OAuth2 flows (`oauth2` only)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flows: Option<OAuthFlows>,
+
+    /// OpenID Connect discovery URL (`openIdConnect` only)
+    #[serde(rename = "openIdConnectUrl", skip_serializing_if = "Option::is_none")]
+    pub open_id_connect_url: Option<String>,
+
+    /// Scope names needed (`oauth2` and `openIdConnect`)
+    ///
+    /// An empty list means no scopes are needed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<Vec<String>>,
+
+    /// Specification extensions: `x-` fields, emitted inline on this object
+    ///
+    /// Only keys starting with `x-` are serialized or deserialized; any other
+    /// key is skipped so it can never collide with a field the spec defines.
+    #[serde(
+        flatten,
+        default,
+        serialize_with = "crate::extensions::serialize",
+        deserialize_with = "crate::extensions::deserialize",
+        skip_serializing_if = "IndexMap::is_empty"
+    )]
+    pub extensions: IndexMap<String, serde_json::Value>,
+}
+
+/// The type of a [`SecurityScheme`]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum SecuritySchemeType {
+    /// `userPassword`
+    #[default]
+    UserPassword,
+    /// `apiKey`: an API key sent as the user or the password
+    ApiKey,
+    /// `X509`: a client certificate
+    #[serde(rename = "X509")]
+    X509,
+    /// `symmetricEncryption`
+    SymmetricEncryption,
+    /// `asymmetricEncryption`
+    AsymmetricEncryption,
+    /// `httpApiKey`: an API key in a header, query parameter or cookie
+    HttpApiKey,
+    /// `http`: HTTP authentication, such as basic or bearer
+    Http,
+    /// `oauth2`
+    Oauth2,
+    /// `openIdConnect`
+    OpenIdConnect,
+    /// `plain`: SASL PLAIN
+    Plain,
+    /// `scramSha256`: SASL SCRAM-SHA-256
+    ScramSha256,
+    /// `scramSha512`: SASL SCRAM-SHA-512
+    ScramSha512,
+    /// `gssapi`: SASL GSSAPI
+    Gssapi,
+}
+
+/// Where an API key is carried: the `in` field of a [`SecurityScheme`]
+///
+/// `User` and `Password` apply to `apiKey`; `Query`, `Header` and `Cookie`
+/// apply to `httpApiKey`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SecuritySchemeLocation {
+    /// The key is sent as the user
+    User,
+    /// The key is sent as the password
+    Password,
+    /// The key is a query parameter
+    Query,
+    /// The key is a header
+    Header,
+    /// The key is a cookie
+    Cookie,
+}
+
+/// The OAuth2 flows a security scheme supports
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct OAuthFlows {
+    /// Implicit flow
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub implicit: Option<OAuthFlow>,
+
+    /// Resource Owner Password Credentials flow
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub password: Option<OAuthFlow>,
+
+    /// Client Credentials flow
+    #[serde(rename = "clientCredentials", skip_serializing_if = "Option::is_none")]
+    pub client_credentials: Option<OAuthFlow>,
+
+    /// Authorization Code flow
+    #[serde(rename = "authorizationCode", skip_serializing_if = "Option::is_none")]
+    pub authorization_code: Option<OAuthFlow>,
+
+    /// Specification extensions: `x-` fields, emitted inline on this object
+    ///
+    /// Only keys starting with `x-` are serialized or deserialized; any other
+    /// key is skipped so it can never collide with a field the spec defines.
+    #[serde(
+        flatten,
+        default,
+        serialize_with = "crate::extensions::serialize",
+        deserialize_with = "crate::extensions::deserialize",
+        skip_serializing_if = "IndexMap::is_empty"
+    )]
+    pub extensions: IndexMap<String, serde_json::Value>,
+}
+
+/// Configuration for one OAuth2 flow
+///
+/// `authorization_url` is required for the implicit and authorization code
+/// flows, and `token_url` for the password, client credentials and
+/// authorization code flows.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct OAuthFlow {
+    /// Authorization URL (implicit and authorization code flows)
+    #[serde(rename = "authorizationUrl", skip_serializing_if = "Option::is_none")]
+    pub authorization_url: Option<String>,
+
+    /// Token URL (password, client credentials and authorization code flows)
+    #[serde(rename = "tokenUrl", skip_serializing_if = "Option::is_none")]
+    pub token_url: Option<String>,
+
+    /// URL for obtaining refresh tokens
+    #[serde(rename = "refreshUrl", skip_serializing_if = "Option::is_none")]
+    pub refresh_url: Option<String>,
+
+    /// Scopes this flow offers: scope name to a short description
+    #[serde(rename = "availableScopes", default)]
+    pub available_scopes: IndexMap<String, String>,
+
+    /// Specification extensions: `x-` fields, emitted inline on this object
+    ///
+    /// Only keys starting with `x-` are serialized or deserialized; any other
+    /// key is skipped so it can never collide with a field the spec defines.
+    #[serde(
+        flatten,
+        default,
+        serialize_with = "crate::extensions::serialize",
+        deserialize_with = "crate::extensions::deserialize",
+        skip_serializing_if = "IndexMap::is_empty"
+    )]
+    pub extensions: IndexMap<String, serde_json::Value>,
 }
 
 /// JSON Schema object

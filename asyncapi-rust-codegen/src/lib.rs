@@ -129,6 +129,57 @@
 //! `#[asyncapi(...)]` via `tags = [...]`. Referencing a name that was never declared
 //! is a compile error.
 //!
+//! ### `#[asyncapi_security_scheme(...)]`
+//!
+//! Declare a reusable security scheme; each becomes one entry in
+//! `components.securitySchemes`. Field names follow the AsyncAPI 3.0 Security
+//! Scheme Object, except that its `name` is spelled `param_name` here because
+//! `name` is the scheme's identifier:
+//!
+//! - `name = "..."` - Scheme identifier (required)
+//! - `type = "..."` - One of `userPassword`, `apiKey`, `X509`, `symmetricEncryption`,
+//!   `asymmetricEncryption`, `httpApiKey`, `http`, `oauth2`, `openIdConnect`, `plain`,
+//!   `scramSha256`, `scramSha512`, `gssapi` (required)
+//! - `description = "..."` - Scheme description (optional)
+//! - `param_name = "..."` - Header, query or cookie parameter name (`httpApiKey`, required)
+//! - `in = "..."` - `user` or `password` for `apiKey`; `query`, `header` or `cookie` for
+//!   `httpApiKey` (required for both)
+//! - `scheme = "..."` - HTTP Authorization scheme, e.g. `"bearer"` (`http`, required)
+//! - `bearer_format = "..."` - Bearer token format hint (`http`, optional)
+//! - `flows(...)` - OAuth2 flows (`oauth2`, required); see below
+//! - `open_id_connect_url = "..."` - OpenID Connect discovery URL (`openIdConnect`, required)
+//! - `scopes = ["a", "b"]` - Scopes needed (`oauth2` and `openIdConnect`, optional)
+//! - `extensions("x-..." = value, ...)` - Specification extensions (optional)
+//!
+//! A field the scheme's `type` requires is a compile error when missing, and so is a
+//! field that doesn't apply to that `type`.
+//!
+//! `flows(...)` takes one or more of `implicit(...)`, `password(...)`,
+//! `client_credentials(...)` and `authorization_code(...)`, each with
+//! `authorization_url` (implicit and authorization code), `token_url` (password,
+//! client credentials and authorization code), an optional `refresh_url`,
+//! `available_scopes("scope" = "description", ...)`, and `extensions(...)`. On an
+//! `oauth2` scheme, every name in `scopes` must appear in some flow's
+//! `available_scopes`.
+//!
+//! ```ignore
+//! #[asyncapi_security_scheme(
+//!     name = "oauth",
+//!     type = "oauth2",
+//!     flows(client_credentials(
+//!         token_url = "https://auth.example.com/token",
+//!         available_scopes("chat:read" = "Read messages", "chat:write" = "Post messages")
+//!     )),
+//!     scopes = ["chat:write"]
+//! )]
+//! #[asyncapi_security_scheme(name = "apiKey", type = "httpApiKey", param_name = "X-API-Key", in = "header")]
+//! ```
+//!
+//! Schemes are referenced by name from `#[asyncapi_server(...)]` and
+//! `#[asyncapi_operation(...)]` via `security = [...]`. The schemes in one list are
+//! alternatives; operation security adds to server security rather than replacing it.
+//! Referencing a name that was never declared is a compile error.
+//!
 //! ### `#[asyncapi_server(...)]`
 //!
 //! Define server connection information:
@@ -138,6 +189,7 @@
 //! - `protocol = "..."` - Protocol (e.g., "wss", "ws", "grpc") (required)
 //! - `description = "..."` - Server description (optional)
 //! - `tags = ["a", "b"]` - Tag names for this server (optional)
+//! - `security = ["a", "b"]` - Security scheme names; any one authorizes a connection (optional)
 //! - `extensions("x-..." = value, ...)` - Specification extensions (optional; see below)
 //!
 //! ### `#[asyncapi_channel(...)]`
@@ -165,6 +217,7 @@
 //! - `messages = [Type1, Type2, ...]` - Message types available for this operation (optional)
 //! - `reply(...)` - Reply information for request/reply operations (optional)
 //! - `tags = ["a", "b"]` - Tag names for this operation (optional)
+//! - `security = ["a", "b"]` - Security scheme names; any one authorizes the operation (optional)
 //! - `extensions("x-..." = value, ...)` - Specification extensions (optional; see below)
 //!
 //! ### `reply(...)` inside `#[asyncapi_operation(...)]`
@@ -268,6 +321,7 @@ use syn::{Data, DeriveInput, parse_macro_input};
 mod asyncapi_attrs;
 mod asyncapi_spec_attrs;
 mod extensions;
+mod security;
 mod serde_attrs;
 
 use asyncapi_attrs::extract_asyncapi_meta;
@@ -744,7 +798,8 @@ pub fn derive_to_asyncapi_message(input: TokenStream) -> TokenStream {
         asyncapi_channel,
         asyncapi_operation,
         asyncapi_messages,
-        asyncapi_tag
+        asyncapi_tag,
+        asyncapi_security_scheme
     )
 )]
 pub fn derive_asyncapi(input: TokenStream) -> TokenStream {
@@ -823,6 +878,42 @@ pub fn derive_asyncapi(input: TokenStream) -> TokenStream {
 
         Ok(quote! { Some(vec![#(#entries),*]) })
     };
+
+    // Security references work like tag references: each name must be
+    // declared with #[asyncapi_security_scheme(...)].
+    let declared_schemes: Vec<&str> = spec_meta
+        .security_schemes
+        .iter()
+        .map(|scheme| scheme.name.as_str())
+        .collect();
+
+    let security_refs =
+        |names: &[String], site: &str| -> Result<proc_macro2::TokenStream, syn::Error> {
+            if names.is_empty() {
+                return Ok(quote! { None });
+            }
+            let entries = names
+                .iter()
+                .map(|name| {
+                    if !declared_schemes.contains(&name.as_str()) {
+                        return Err(syn::Error::new(
+                            proc_macro2::Span::call_site(),
+                            format!(
+                                "unknown security scheme \"{name}\" on {site}; declare it with \
+                                 #[asyncapi_security_scheme(name = \"{name}\", ...)]"
+                            ),
+                        ));
+                    }
+                    Ok(quote! {
+                        asyncapi_rust::SecuritySchemeRef::Reference {
+                            reference: format!("#/components/securitySchemes/{}", #name),
+                        }
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+
+            Ok(quote! { Some(vec![#(#entries),*]) })
+        };
 
     let info_tags = match tag_refs(&spec_meta.tags, "the API") {
         Ok(tokens) => tokens,
@@ -1014,6 +1105,11 @@ pub fn derive_asyncapi(input: TokenStream) -> TokenStream {
             };
 
             let server_extensions = extensions_tokens(&server.extensions);
+            let server_security =
+                match security_refs(&server.security, &format!("server '{}'", name)) {
+                    Ok(tokens) => tokens,
+                    Err(err) => return err.to_compile_error(),
+                };
 
             quote! {
                 servers.insert(
@@ -1026,6 +1122,7 @@ pub fn derive_asyncapi(input: TokenStream) -> TokenStream {
                         variables: #variables,
                         bindings: #bindings,
                         tags: #server_tags,
+                        security: #server_security,
                         extensions: #server_extensions,
                     }
                 );
@@ -1230,6 +1327,11 @@ pub fn derive_asyncapi(input: TokenStream) -> TokenStream {
             let summary = optional_string(&operation.summary);
             let description = optional_string(&operation.description);
             let operation_extensions = extensions_tokens(&operation.extensions);
+            let operation_security =
+                match security_refs(&operation.security, &format!("operation '{}'", name)) {
+                    Ok(tokens) => tokens,
+                    Err(err) => return err.to_compile_error(),
+                };
 
             let operation_tags = match tag_refs(&operation.tags, &format!("operation '{}'", name)) {
                 Ok(tokens) => tokens,
@@ -1472,6 +1574,7 @@ pub fn derive_asyncapi(input: TokenStream) -> TokenStream {
                         bindings: #bindings,
                         reply: #reply_field,
                         tags: #operation_tags,
+                        security: #operation_security,
                         extensions: #operation_extensions,
                     }
                 );
@@ -1540,15 +1643,41 @@ pub fn derive_asyncapi(input: TokenStream) -> TokenStream {
         }
     };
 
-    let components_code = if all_message_types.is_empty() && tag_entries.is_empty() {
+    let security_schemes_code = if spec_meta.security_schemes.is_empty() {
+        quote! { None }
+    } else {
+        let entries = spec_meta.security_schemes.iter().map(|scheme| {
+            let name = &scheme.name;
+            let tokens = security::security_scheme_tokens(scheme);
+            quote! {
+                security_schemes.insert(
+                    #name.to_string(),
+                    asyncapi_rust::SecuritySchemeRef::Inline(Box::new(#tokens)),
+                );
+            }
+        });
+        quote! {
+            {
+                let mut security_schemes = asyncapi_rust::indexmap::IndexMap::new();
+                #(#entries)*
+                Some(security_schemes)
+            }
+        }
+    };
+
+    let components_code = if all_message_types.is_empty()
+        && tag_entries.is_empty()
+        && spec_meta.security_schemes.is_empty()
+    {
         quote! { None }
     } else if all_message_types.is_empty() {
-        // Tags only: no message types to walk.
+        // Tags or security schemes only: no message types to walk.
         quote! {
             Some(asyncapi_rust::Components {
                 messages: None,
                 schemas: None,
                 tags: #tags_code,
+                security_schemes: #security_schemes_code,
                 extensions: asyncapi_rust::indexmap::IndexMap::new(),
             })
         }
@@ -1584,6 +1713,7 @@ pub fn derive_asyncapi(input: TokenStream) -> TokenStream {
                     messages: if messages.is_empty() { None } else { Some(messages) },
                     schemas: if schemas.is_empty() { None } else { Some(schemas) },
                     tags: #tags_code,
+                    security_schemes: #security_schemes_code,
                     extensions: asyncapi_rust::indexmap::IndexMap::new(),
                 })
             }

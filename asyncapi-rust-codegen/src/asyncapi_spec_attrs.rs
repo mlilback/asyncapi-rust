@@ -1,6 +1,7 @@
 //! Utilities for parsing asyncapi spec-level attributes
 
 use crate::extensions::{ExtensionMeta, parse_extensions_into};
+use crate::security::{SecuritySchemeMeta, extract_security_scheme};
 use syn::spanned::Spanned;
 use syn::{Attribute, LitStr, Path};
 
@@ -118,6 +119,9 @@ pub struct AsyncApiSpecMeta {
     pub extensions: Vec<ExtensionMeta>,
     /// Extensions on the Info object, from `info_extensions(...)`
     pub info_extensions: Vec<ExtensionMeta>,
+    /// Schemes declared with #[asyncapi_security_scheme(...)], becoming
+    /// components.securitySchemes
+    pub security_schemes: Vec<SecuritySchemeMeta>,
 }
 
 /// A tag declared with `#[asyncapi_tag(name = "...", description = "...")]`
@@ -140,6 +144,8 @@ pub struct ServerMeta {
     pub variables: Vec<ServerVariableMeta>,
     pub mqtt: Option<MqttServerBindingsMeta>,
     pub tags: Vec<String>,
+    /// Security scheme names from `security = [...]`
+    pub security: Vec<String>,
     /// Specification extensions from `extensions("x-..." = ...)`
     pub extensions: Vec<ExtensionMeta>,
 }
@@ -221,6 +227,8 @@ pub struct OperationMeta {
     pub mqtt: Option<OperationMqttBindingsMeta>,
     pub reply: Option<OperationReplyMeta>,
     pub tags: Vec<String>,
+    /// Security scheme names from `security = [...]`
+    pub security: Vec<String>,
     /// Specification extensions from `extensions("x-..." = ...)`
     pub extensions: Vec<ExtensionMeta>,
 }
@@ -300,6 +308,15 @@ pub fn extract_asyncapi_spec_meta(attrs: &[Attribute]) -> syn::Result<AsyncApiSp
             })?;
         } else if attr.path().is_ident("asyncapi_tag") {
             meta.tag_defs.push(extract_tag_def(attr)?);
+        } else if attr.path().is_ident("asyncapi_security_scheme") {
+            let scheme = extract_security_scheme(attr)?;
+            if meta.security_schemes.iter().any(|s| s.name == scheme.name) {
+                return Err(syn::Error::new_spanned(
+                    attr,
+                    format!("security scheme \"{}\" is declared twice", scheme.name),
+                ));
+            }
+            meta.security_schemes.push(scheme);
         } else if attr.path().is_ident("asyncapi_server") {
             // Parse server attributes
             if let Some(server) = extract_server(attr)? {
@@ -339,6 +356,7 @@ fn extract_message_types(attr: &Attribute) -> syn::Result<Vec<Path>> {
 
 /// Extract server metadata from `#[asyncapi_server(...)]` attribute
 fn extract_server(attr: &Attribute) -> syn::Result<Option<ServerMeta>> {
+    let mut security = Vec::new();
     let mut extensions = Vec::new();
     let mut name = None;
     let mut tags = Vec::new();
@@ -381,6 +399,8 @@ fn extract_server(attr: &Attribute) -> syn::Result<Option<ServerMeta>> {
             }
         } else if nested.path.is_ident("tags") {
             tags = extract_tag_names(&nested)?;
+        } else if nested.path.is_ident("security") {
+            security = extract_tag_names(&nested)?;
         } else if nested.path.is_ident("extensions") {
             parse_extensions_into(&nested, &mut extensions)?;
         }
@@ -400,6 +420,7 @@ fn extract_server(attr: &Attribute) -> syn::Result<Option<ServerMeta>> {
         variables,
         mqtt,
         tags,
+        security,
         extensions,
     }))
 }
@@ -716,6 +737,7 @@ fn extract_mqtt_operation_bindings(
 
 /// Extract operation metadata from `#[asyncapi_operation(...)]` attribute
 fn extract_operation(attr: &Attribute) -> syn::Result<Option<OperationMeta>> {
+    let mut security = Vec::new();
     let mut extensions = Vec::new();
     use syn::Token;
     use syn::punctuated::Punctuated;
@@ -773,6 +795,8 @@ fn extract_operation(attr: &Attribute) -> syn::Result<Option<OperationMeta>> {
             reply = Some(extract_operation_reply(&nested)?);
         } else if nested.path.is_ident("tags") {
             tags = extract_tag_names(&nested)?;
+        } else if nested.path.is_ident("security") {
+            security = extract_tag_names(&nested)?;
         } else if nested.path.is_ident("extensions") {
             parse_extensions_into(&nested, &mut extensions)?;
         }
@@ -794,6 +818,7 @@ fn extract_operation(attr: &Attribute) -> syn::Result<Option<OperationMeta>> {
         mqtt,
         reply,
         tags,
+        security,
         extensions,
     }))
 }
