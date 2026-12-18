@@ -11,7 +11,7 @@
 //! Add to your `Cargo.toml`:
 //! ```toml
 //! [dependencies]
-//! asyncapi-rust = "0.1"
+//! asyncapi-rust = "0.6"
 //! serde = { version = "1.0", features = ["derive"] }
 //! schemars = { version = "0.8", features = ["derive"] }
 //! ```

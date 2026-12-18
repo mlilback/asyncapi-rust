@@ -126,7 +126,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-asyncapi-rust = "0.4"
+asyncapi-rust = "0.6"
 serde = { version = "1.0", features = ["derive"] }
 schemars = { version = "1.1", features = ["derive"] }
 
@@ -522,7 +522,7 @@ pub enum TimestampedMessage {
 **Cargo.toml configuration:**
 ```toml
 [dependencies]
-asyncapi-rust = "0.4"
+asyncapi-rust = "0.6"
 chrono = { version = "0.4", features = ["serde"] }
 schemars = { version = "1.1", features = ["derive", "chrono04"] }
 ```
