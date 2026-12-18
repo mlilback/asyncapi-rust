@@ -1,3 +1,48 @@
+## [0.6.0] - 2026-12-18
+
+### Build
+
+- **deps:** Move to syn 3 and require serde_json >= 1.0.157
+
+
+
+### ⚡ Features
+
+
+- Reject generic types in message lists with a clear error (closes #23) ([#23](https://github.com/mlilback/asyncapi-rust/issues/23))
+
+- Add reply info to operations (closes #20) ([#20](https://github.com/mlilback/asyncapi-rust/issues/20), [#17](https://github.com/mlilback/asyncapi-rust/issues/17))
+
+- Add support for tags (closes #16) ([#16](https://github.com/mlilback/asyncapi-rust/issues/16))
+
+- Title and summary on channels and operations ([#28](https://github.com/mlilback/asyncapi-rust/pull/28))
+
+- Add specification extensions (closes #13) ([#13](https://github.com/mlilback/asyncapi-rust/issues/13))
+
+
+### 🐛 Bug Fixes
+
+
+- Keep the tag discriminant on newtype enum variants (closes #18) ([#18](https://github.com/mlilback/asyncapi-rust/issues/18))
+
+- Emit channel and operation descriptions (closes #24) ([#24](https://github.com/mlilback/asyncapi-rust/issues/24))
+
+- Apply container rename_all to tagged-enum variant discriminants ([#25](https://github.com/mlilback/asyncapi-rust/issues/25), [#26](https://github.com/mlilback/asyncapi-rust/pull/26))
+
+
+### 📚 Documentation
+
+
+- Add 0.5.x → 0.6.0 migration guide and request/reply section
+
+
+
+
+### New Contributors
+
+* @StayBlue made their first contribution with the #25 fix, cherry-picked from #26
+* @The1TrueJoe made their first contribution in #28
+
 ## [0.5.0] - 2026-07-24
 
 ### ⚡ Features
