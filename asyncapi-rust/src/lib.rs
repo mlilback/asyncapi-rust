@@ -11,9 +11,9 @@
 //! Add to your `Cargo.toml`:
 //! ```toml
 //! [dependencies]
-//! asyncapi-rust = "0.6"
+//! asyncapi-rust = "0.7"
 //! serde = { version = "1.0", features = ["derive"] }
-//! schemars = { version = "0.8", features = ["derive"] }
+//! schemars = { version = "1.1", features = ["derive"] }
 //! ```
 //!
 //! Define your WebSocket messages:

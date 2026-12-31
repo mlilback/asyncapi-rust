@@ -1,6 +1,7 @@
 //! Utilities for parsing asyncapi spec-level attributes
 
 use crate::extensions::{ExtensionMeta, parse_extensions_into};
+use crate::security::{SecuritySchemeMeta, extract_security_scheme};
 use syn::spanned::Spanned;
 use syn::{Attribute, LitStr, Path};
 
@@ -48,12 +49,14 @@ fn message_type_path(ty: syn::Type, attr_name: &str) -> syn::Result<Path> {
     Ok(type_path.path.clone())
 }
 
-/// Parse `tags = ["a", "b"]` from nested meta.
+/// Parse a list of names, `tags = ["a", "b"]` or `security = ["a", "b"]`,
+/// from nested meta.
 ///
-/// Tag references are plain names; they are resolved against the
-/// `#[asyncapi_tag(...)]` declarations when the spec is generated, so an
-/// unknown name becomes a compile error rather than a dangling `$ref`.
-fn extract_tag_names(nested: &syn::meta::ParseNestedMeta) -> syn::Result<Vec<String>> {
+/// The names are references, resolved against the `#[asyncapi_tag(...)]` or
+/// `#[asyncapi_security_scheme(...)]` declarations when the spec is generated,
+/// so an unknown name becomes a compile error rather than a dangling `$ref`.
+/// The literals are kept so that error can point at the misspelled name.
+fn extract_name_refs(nested: &syn::meta::ParseNestedMeta) -> syn::Result<Vec<LitStr>> {
     use syn::Token;
     use syn::punctuated::Punctuated;
 
@@ -62,7 +65,7 @@ fn extract_tag_names(nested: &syn::meta::ParseNestedMeta) -> syn::Result<Vec<Str
     syn::bracketed!(content in nested.input);
     let names: Punctuated<LitStr, Token![,]> =
         content.parse_terminated(|stream| stream.parse(), Token![,])?;
-    Ok(names.into_iter().map(|lit| lit.value()).collect())
+    Ok(names.into_iter().collect())
 }
 
 /// Extract a tag declaration from `#[asyncapi_tag(name = "...", description = "...")]`
@@ -113,11 +116,14 @@ pub struct AsyncApiSpecMeta {
     /// Tags declared with #[asyncapi_tag(...)], becoming components.tags
     pub tag_defs: Vec<TagMeta>,
     /// Tag names referenced from #[asyncapi(tags = [...])] for info.tags
-    pub tags: Vec<String>,
+    pub tags: Vec<LitStr>,
     /// Extensions on the document root, from `extensions(...)`
     pub extensions: Vec<ExtensionMeta>,
     /// Extensions on the Info object, from `info_extensions(...)`
     pub info_extensions: Vec<ExtensionMeta>,
+    /// Schemes declared with #[asyncapi_security_scheme(...)], becoming
+    /// components.securitySchemes
+    pub security_schemes: Vec<SecuritySchemeMeta>,
 }
 
 /// A tag declared with `#[asyncapi_tag(name = "...", description = "...")]`
@@ -139,7 +145,9 @@ pub struct ServerMeta {
     pub description: Option<String>,
     pub variables: Vec<ServerVariableMeta>,
     pub mqtt: Option<MqttServerBindingsMeta>,
-    pub tags: Vec<String>,
+    pub tags: Vec<LitStr>,
+    /// Security scheme names from `security = [...]`
+    pub security: Vec<LitStr>,
     /// Specification extensions from `extensions("x-..." = ...)`
     pub extensions: Vec<ExtensionMeta>,
 }
@@ -190,7 +198,7 @@ pub struct ChannelMeta {
     pub summary: Option<String>,
     pub description: Option<String>,
     pub parameters: Vec<ParameterMeta>,
-    pub tags: Vec<String>,
+    pub tags: Vec<LitStr>,
     /// Specification extensions from `extensions("x-..." = ...)`
     pub extensions: Vec<ExtensionMeta>,
 }
@@ -220,7 +228,9 @@ pub struct OperationMeta {
     pub messages: Vec<Path>,
     pub mqtt: Option<OperationMqttBindingsMeta>,
     pub reply: Option<OperationReplyMeta>,
-    pub tags: Vec<String>,
+    pub tags: Vec<LitStr>,
+    /// Security scheme names from `security = [...]`
+    pub security: Vec<LitStr>,
     /// Specification extensions from `extensions("x-..." = ...)`
     pub extensions: Vec<ExtensionMeta>,
 }
@@ -290,7 +300,7 @@ pub fn extract_asyncapi_spec_meta(attrs: &[Attribute]) -> syn::Result<AsyncApiSp
                     let s: syn::LitStr = value.parse()?;
                     meta.description = Some(s.value());
                 } else if nested.path.is_ident("tags") {
-                    meta.tags = extract_tag_names(&nested)?;
+                    meta.tags = extract_name_refs(&nested)?;
                 } else if nested.path.is_ident("extensions") {
                     parse_extensions_into(&nested, &mut meta.extensions)?;
                 } else if nested.path.is_ident("info_extensions") {
@@ -300,6 +310,15 @@ pub fn extract_asyncapi_spec_meta(attrs: &[Attribute]) -> syn::Result<AsyncApiSp
             })?;
         } else if attr.path().is_ident("asyncapi_tag") {
             meta.tag_defs.push(extract_tag_def(attr)?);
+        } else if attr.path().is_ident("asyncapi_security_scheme") {
+            let scheme = extract_security_scheme(attr)?;
+            if meta.security_schemes.iter().any(|s| s.name == scheme.name) {
+                return Err(syn::Error::new_spanned(
+                    attr,
+                    format!("security scheme \"{}\" is declared twice", scheme.name),
+                ));
+            }
+            meta.security_schemes.push(scheme);
         } else if attr.path().is_ident("asyncapi_server") {
             // Parse server attributes
             if let Some(server) = extract_server(attr)? {
@@ -339,6 +358,7 @@ fn extract_message_types(attr: &Attribute) -> syn::Result<Vec<Path>> {
 
 /// Extract server metadata from `#[asyncapi_server(...)]` attribute
 fn extract_server(attr: &Attribute) -> syn::Result<Option<ServerMeta>> {
+    let mut security = Vec::new();
     let mut extensions = Vec::new();
     let mut name = None;
     let mut tags = Vec::new();
@@ -380,7 +400,9 @@ fn extract_server(attr: &Attribute) -> syn::Result<Option<ServerMeta>> {
                 mqtt = Some(var);
             }
         } else if nested.path.is_ident("tags") {
-            tags = extract_tag_names(&nested)?;
+            tags = extract_name_refs(&nested)?;
+        } else if nested.path.is_ident("security") {
+            security = extract_name_refs(&nested)?;
         } else if nested.path.is_ident("extensions") {
             parse_extensions_into(&nested, &mut extensions)?;
         }
@@ -400,6 +422,7 @@ fn extract_server(attr: &Attribute) -> syn::Result<Option<ServerMeta>> {
         variables,
         mqtt,
         tags,
+        security,
         extensions,
     }))
 }
@@ -591,7 +614,7 @@ fn extract_channel(attr: &Attribute) -> syn::Result<Option<ChannelMeta>> {
                 parameters.push(param);
             }
         } else if nested.path.is_ident("tags") {
-            tags = extract_tag_names(&nested)?;
+            tags = extract_name_refs(&nested)?;
         } else if nested.path.is_ident("extensions") {
             parse_extensions_into(&nested, &mut extensions)?;
         }
@@ -716,6 +739,7 @@ fn extract_mqtt_operation_bindings(
 
 /// Extract operation metadata from `#[asyncapi_operation(...)]` attribute
 fn extract_operation(attr: &Attribute) -> syn::Result<Option<OperationMeta>> {
+    let mut security = Vec::new();
     let mut extensions = Vec::new();
     use syn::Token;
     use syn::punctuated::Punctuated;
@@ -772,7 +796,9 @@ fn extract_operation(attr: &Attribute) -> syn::Result<Option<OperationMeta>> {
         } else if nested.path.is_ident("reply") {
             reply = Some(extract_operation_reply(&nested)?);
         } else if nested.path.is_ident("tags") {
-            tags = extract_tag_names(&nested)?;
+            tags = extract_name_refs(&nested)?;
+        } else if nested.path.is_ident("security") {
+            security = extract_name_refs(&nested)?;
         } else if nested.path.is_ident("extensions") {
             parse_extensions_into(&nested, &mut extensions)?;
         }
@@ -794,6 +820,7 @@ fn extract_operation(attr: &Attribute) -> syn::Result<Option<OperationMeta>> {
         mqtt,
         reply,
         tags,
+        security,
         extensions,
     }))
 }
@@ -1201,12 +1228,10 @@ mod tests {
         assert_eq!(meta.tag_defs[1].name, "chat");
         assert!(meta.tag_defs[1].description.is_none());
 
-        assert_eq!(meta.tags, vec!["public".to_string()]);
-        assert_eq!(meta.channels[0].tags, vec!["chat".to_string()]);
-        assert_eq!(
-            meta.operations[0].tags,
-            vec!["chat".to_string(), "public".to_string()]
-        );
+        let values = |lits: &[LitStr]| lits.iter().map(LitStr::value).collect::<Vec<_>>();
+        assert_eq!(values(&meta.tags), ["public"]);
+        assert_eq!(values(&meta.channels[0].tags), ["chat"]);
+        assert_eq!(values(&meta.operations[0].tags), ["chat", "public"]);
     }
 
     #[test]

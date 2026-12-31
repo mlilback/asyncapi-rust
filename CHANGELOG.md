@@ -1,3 +1,33 @@
+## [0.7.0] - 2026-12-31
+
+### Build
+
+- **deps:** Drop unused serde and serde_json from codegen
+
+
+
+### ⚡ Features
+
+
+- Add security schemes (closes #19) ([#19](https://github.com/mlilback/asyncapi-rust/issues/19))
+
+
+### 🐛 Bug Fixes
+
+
+- Point unknown tag and security references at the name
+
+
+### 📚 Documentation
+
+
+- Release with cargo publish --workspace and keep changelog fixes
+
+- Correct the schemars version in the crate install snippet
+
+
+
+
 ## [0.6.0] - 2026-12-18
 
 ### Build

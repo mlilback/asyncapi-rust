@@ -138,6 +138,12 @@ else
     git-cliff --unreleased --tag "v$SUGGESTED_VERSION" --prepend CHANGELOG.md
 fi
 
+# Cherry-picked contributor commits carry no PR reference, so git-cliff
+# can misattribute their issue links and miss their authors under
+# "New Contributors". Fix those by hand before committing.
+echo ""
+echo -e "${YELLOW}Review CHANGELOG.md before committing: git-cliff misattributes cherry-picked commits.${NC}"
+
 # Show diff
 echo ""
 echo "Changes to be committed:"
@@ -176,15 +182,11 @@ echo ""
 echo "2. Push to GitHub:"
 echo "   git push origin main && git push origin v$SUGGESTED_VERSION"
 echo ""
-echo "3. Publish to crates.io (in dependency order):"
-echo "   cd asyncapi-rust-models && cargo publish"
-echo "   sleep 30  # Wait for crates.io indexing"
-echo "   cd ../asyncapi-rust-codegen && cargo publish"
-echo "   sleep 30"
-echo "   cd ../asyncapi-rust && cargo publish"
+echo "3. Publish to crates.io (orders the crates and waits for indexing itself):"
+echo "   cargo publish --workspace"
 echo ""
-echo "4. Create GitHub release:"
-echo "   git-cliff --latest --strip header | \\"
+echo "4. Create GitHub release from the committed CHANGELOG section:"
+echo "   awk '/^## \\[$SUGGESTED_VERSION\\]/{f=1;next} /^## \\[/{f=0} f' CHANGELOG.md | \\"
 echo "     gh release create v$SUGGESTED_VERSION --title \"v$SUGGESTED_VERSION\" --notes-file -"
 echo ""
 echo "Or to undo (before pushing):"

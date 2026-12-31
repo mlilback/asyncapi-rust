@@ -1660,3 +1660,173 @@ fn test_specification_extensions_serde_keeps_only_x_keys() {
     assert_eq!(back["info"]["x-info"], 2);
     assert_eq!(back["channels"]["c"]["x-c"], 3);
 }
+
+#[test]
+fn test_security_schemes() {
+    // #19: schemes are declared once, land in components.securitySchemes, and
+    // servers and operations reference them.
+    #[derive(Serialize, Deserialize, JsonSchema, ToAsyncApiMessage)]
+    #[serde(tag = "type")]
+    pub enum SecMsg {
+        Post { text: String },
+    }
+
+    #[derive(AsyncApi)]
+    #[asyncapi(title = "Secure API", version = "1.0.0")]
+    #[asyncapi_security_scheme(
+        name = "apiKey",
+        type = "httpApiKey",
+        param_name = "X-API-Key",
+        in = "header",
+        description = "Key issued per client"
+    )]
+    #[asyncapi_security_scheme(
+        name = "bearer",
+        type = "http",
+        scheme = "bearer",
+        bearer_format = "JWT"
+    )]
+    #[asyncapi_security_scheme(
+        name = "oauth",
+        type = "oauth2",
+        flows(
+            client_credentials(
+                token_url = "https://auth.example.com/token",
+                available_scopes("chat:read" = "Read messages", "chat:write" = "Post messages")
+            ),
+            extensions("x-flows" = 1)
+        ),
+        scopes = ["chat:write"],
+        extensions("x-provider" = "example")
+    )]
+    #[asyncapi_security_scheme(name = "cert", type = "X509")]
+    #[asyncapi_server(
+        name = "prod",
+        host = "chat.example.com",
+        protocol = "wss",
+        security = ["apiKey", "bearer"]
+    )]
+    #[asyncapi_channel(name = "chat", address = "/chat")]
+    #[asyncapi_operation(
+        name = "post",
+        action = "send",
+        channel = "chat",
+        messages = [SecMsg],
+        security = ["oauth"]
+    )]
+    #[asyncapi_operation(name = "read", action = "receive", channel = "chat", messages = [SecMsg])]
+    struct SecureApi;
+
+    let json = serde_json::to_value(SecureApi::asyncapi_spec()).unwrap();
+    let schemes = &json["components"]["securitySchemes"];
+
+    assert_eq!(
+        schemes["apiKey"],
+        serde_json::json!({
+            "type": "httpApiKey",
+            "description": "Key issued per client",
+            "name": "X-API-Key",
+            "in": "header"
+        })
+    );
+    assert_eq!(
+        schemes["bearer"],
+        serde_json::json!({ "type": "http", "scheme": "bearer", "bearerFormat": "JWT" })
+    );
+    assert_eq!(schemes["cert"], serde_json::json!({ "type": "X509" }));
+
+    let oauth = &schemes["oauth"];
+    assert_eq!(oauth["type"], "oauth2");
+    assert_eq!(oauth["scopes"], serde_json::json!(["chat:write"]));
+    assert_eq!(oauth["x-provider"], "example");
+    assert_eq!(oauth["flows"]["x-flows"], 1);
+    let flow = &oauth["flows"]["clientCredentials"];
+    assert_eq!(flow["tokenUrl"], "https://auth.example.com/token");
+    assert_eq!(flow["availableScopes"]["chat:read"], "Read messages");
+    assert!(flow.get("authorizationUrl").is_none());
+    assert!(oauth["flows"].get("implicit").is_none());
+
+    assert_eq!(
+        json["servers"]["prod"]["security"],
+        serde_json::json!([
+            { "$ref": "#/components/securitySchemes/apiKey" },
+            { "$ref": "#/components/securitySchemes/bearer" }
+        ])
+    );
+    assert_eq!(
+        json["operations"]["post"]["security"],
+        serde_json::json!([{ "$ref": "#/components/securitySchemes/oauth" }])
+    );
+    assert!(json["operations"]["read"].get("security").is_none());
+}
+
+#[test]
+fn test_security_schemes_only_still_emit_components() {
+    #[derive(AsyncApi)]
+    #[asyncapi(title = "Schemes Only", version = "1.0.0")]
+    #[asyncapi_security_scheme(name = "user", type = "userPassword")]
+    struct SchemesOnlyApi;
+
+    let json = serde_json::to_value(SchemesOnlyApi::asyncapi_spec()).unwrap();
+    assert_eq!(
+        json["components"]["securitySchemes"]["user"]["type"],
+        "userPassword"
+    );
+    assert!(json["components"].get("messages").is_none());
+}
+
+#[test]
+fn test_security_schemes_round_trip() {
+    use asyncapi_rust::{AsyncApiSpec, SecuritySchemeRef, SecuritySchemeType};
+
+    let doc = serde_json::json!({
+        "asyncapi": "3.0.0",
+        "info": { "title": "T", "version": "1" },
+        "operations": {
+            "op": {
+                "action": "send",
+                "channel": { "$ref": "#/channels/c" },
+                "security": [
+                    { "$ref": "#/components/securitySchemes/oauth" },
+                    { "type": "scramSha512", "description": "inline" }
+                ]
+            }
+        },
+        "components": {
+            "securitySchemes": {
+                "oauth": {
+                    "type": "oauth2",
+                    "flows": {
+                        "implicit": {
+                            "authorizationUrl": "https://a",
+                            "availableScopes": { "r": "read" }
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let spec: AsyncApiSpec = serde_json::from_value(doc.clone()).unwrap();
+    let security = spec.operations.as_ref().unwrap()["op"]
+        .security
+        .as_ref()
+        .unwrap();
+    assert!(matches!(security[0], SecuritySchemeRef::Reference { .. }));
+    match &security[1] {
+        SecuritySchemeRef::Inline(scheme) => {
+            assert_eq!(scheme.scheme_type, SecuritySchemeType::ScramSha512)
+        }
+        other => panic!("expected an inline scheme, got {other:?}"),
+    }
+
+    let back = serde_json::to_value(&spec).unwrap();
+    assert_eq!(
+        back["operations"]["op"]["security"],
+        doc["operations"]["op"]["security"]
+    );
+    assert_eq!(
+        back["components"]["securitySchemes"],
+        doc["components"]["securitySchemes"]
+    );
+}

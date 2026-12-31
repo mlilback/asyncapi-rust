@@ -72,10 +72,17 @@ git-cliff -o CHANGELOG.md
 git-cliff --unreleased --tag v0.2.0 --prepend CHANGELOG.md
 ```
 
+**Review the new section before committing.** git-cliff links issues and
+credits contributors from commit messages and PR references. A contributor's
+commit that was cherry-picked rather than merged through its own PR has no PR
+reference, so cliff can attach its issue link to a neighbouring commit and
+leave its author out of "New Contributors". Correct the section by hand; the
+GitHub release notes are taken from this file, so the fix carries through.
+
 ### 4. Commit and Tag
 
 ```bash
-git add Cargo.toml asyncapi-rust/Cargo.toml Cargo.lock CHANGELOG.md
+git add Cargo.toml asyncapi-rust/Cargo.toml CHANGELOG.md
 git commit -m "chore(release): prepare for v0.2.0"
 git tag -a v0.2.0 -m "Release v0.2.0"
 ```
@@ -89,43 +96,30 @@ git push origin v0.2.0
 
 ### 6. Publish to crates.io
 
-**Important:** Publish in dependency order with delays for crates.io indexing.
-
 ```bash
-# 1. Publish models (no dependencies)
-cd asyncapi-rust-models
-cargo publish
-cd ..
-
-# 2. Wait for indexing
-sleep 30
-
-# 3. Publish codegen (depends on models)
-cd asyncapi-rust-codegen
-cargo publish
-cd ..
-
-# 4. Wait for indexing
-sleep 30
-
-# 5. Publish main crate (depends on both)
-cd asyncapi-rust
-cargo publish
-cd ..
+cargo publish --workspace
 ```
+
+Cargo (1.90+) publishes the three crates in dependency order and waits for
+each to appear in the index before publishing the crates that depend on it.
+Run `cargo publish --workspace --dry-run` first to package and verify all
+three without uploading.
+
+The token comes from `~/.cargo/credentials.toml` (or the Keychain, if a
+credential provider is configured). After regenerating it on crates.io, store
+the new one with `cargo login`.
 
 ### 7. Create GitHub Release
 
-```bash
-# Generate release notes from latest tag
-git-cliff --latest --strip header > release-notes.txt
+Take the notes from the committed CHANGELOG section rather than regenerating
+them with git-cliff, so any hand corrections from step 3 are kept:
 
-# Create release using GitHub CLI
+```bash
+awk '/^## \[0.2.0\]/{f=1;next} /^## \[/{f=0} f' CHANGELOG.md > release-notes.md
+
 gh release create v0.2.0 \
   --title "v0.2.0" \
-  --notes-file release-notes.txt
-
-# Or copy release-notes.txt and create release via GitHub web UI
+  --notes-file release-notes.md
 ```
 
 ## Version Bump Rules (Pre-1.0)
@@ -199,8 +193,14 @@ git-cliff --bump --unreleased | grep -oE '[0-9]+\.[0-9]+\.[0-9]+'
 - Checkout main: `git checkout main`
 
 **Crates.io publish fails with "not found"**
-- Wait longer between publishes (try 60s instead of 30s)
-- Check crates.io to verify previous crate appeared
+- Use `cargo publish --workspace`, which waits for indexing itself; this only
+  happens when publishing crates one at a time without waiting
+
+**CI fails only on the MSRV job**
+- The MSRV is `rust-version` in the workspace `Cargo.toml`, tested by the
+  matrix in `.github/workflows/ci.yml`. To check locally:
+  `rustup toolchain install <msrv> --profile minimal` then
+  `cargo +<msrv> test --workspace --all-features`
 
 **Want to undo a release (before pushing):**
 ```bash
@@ -209,19 +209,21 @@ git reset --hard HEAD~1
 git tag -d v0.2.0
 
 # Restore files
-git checkout Cargo.toml asyncapi-rust/Cargo.toml Cargo.lock CHANGELOG.md
+git checkout Cargo.toml asyncapi-rust/Cargo.toml CHANGELOG.md
 ```
 
 ## Release Checklist
 
 - [ ] All tests passing: `cargo test`
+- [ ] Tests pass on the MSRV toolchain (CI matrix)
 - [ ] Code formatted: `cargo fmt --check`
 - [ ] No clippy warnings: `cargo clippy`
 - [ ] Documentation builds: `cargo doc --no-deps`
 - [ ] Examples run: `cargo run --example message_integration`
 - [ ] On main branch with no uncommitted changes
 - [ ] Version numbers updated in all Cargo.toml files
-- [ ] CHANGELOG.md generated and reviewed
+- [ ] CHANGELOG.md generated and reviewed (contributor credit for cherry-picks)
+- [ ] `cargo publish --workspace --dry-run` succeeds
 - [ ] Git tag created
 - [ ] Pushed to GitHub
 - [ ] All three crates published to crates.io
