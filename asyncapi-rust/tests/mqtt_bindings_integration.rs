@@ -106,3 +106,57 @@ fn message_mqtt_bindings_emitted() {
     assert_eq!(mqtt.content_type.as_deref(), Some("application/json"));
     assert_eq!(mqtt.binding_version.as_deref(), Some("1.0"));
 }
+
+/// Every `#/components/schemas/X` reference has a definition, and no
+/// schemars-style `#/$defs/X` reference (which resolves from the document root,
+/// where there is no `$defs`) is left behind.
+#[test]
+fn message_mqtt_binding_definitions_are_hoisted() {
+    #[derive(Serialize, Deserialize, JsonSchema)]
+    pub struct RequestId {
+        pub id: u32,
+    }
+
+    #[derive(Serialize, Deserialize, JsonSchema)]
+    pub struct Correlation {
+        pub request: RequestId,
+    }
+
+    #[derive(Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "lowercase")]
+    pub enum Region {
+        East,
+        West,
+    }
+
+    #[derive(Serialize, Deserialize, JsonSchema)]
+    pub struct Topic {
+        pub region: Region,
+    }
+
+    #[derive(Serialize, Deserialize, JsonSchema, ToAsyncApiMessage)]
+    #[asyncapi(mqtt(correlation_data = Correlation, response_topic = Topic))]
+    pub struct Command {
+        pub name: String,
+    }
+
+    #[derive(AsyncApi)]
+    #[asyncapi(title = "Nested", version = "1.0.0")]
+    #[asyncapi_messages(Command)]
+    pub struct NestedApi;
+
+    let json = serde_json::to_value(NestedApi::asyncapi_spec()).unwrap();
+    let mqtt = &json["components"]["messages"]["Command"]["bindings"]["mqtt"];
+    assert_eq!(
+        mqtt["correlationData"]["properties"]["request"]["$ref"],
+        "#/components/schemas/RequestId"
+    );
+    assert_eq!(
+        mqtt["responseTopic"]["properties"]["region"]["$ref"],
+        "#/components/schemas/Region"
+    );
+    let schemas = &json["components"]["schemas"];
+    assert_eq!(schemas["RequestId"]["type"], "object");
+    assert_eq!(schemas["Region"]["type"], "string");
+    assert!(!json.to_string().contains("$defs"));
+}

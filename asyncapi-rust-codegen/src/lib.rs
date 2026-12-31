@@ -538,7 +538,7 @@ pub fn derive_to_asyncapi_message(input: TokenStream) -> TokenStream {
     });
 
     let message_headers = messages.iter().map(|m| match &m.headers {
-        Some(ty) => quote! { serde_json::from_value(headers_schema::<#ty>().0).ok() },
+        Some(ty) => quote! { serde_json::from_value(headers_schema::<#ty>()).ok() },
         None => quote! { None },
     });
 
@@ -558,27 +558,56 @@ pub fn derive_to_asyncapi_message(input: TokenStream) -> TokenStream {
         None => quote! { None },
     });
 
-    // Variants often share one headers type; its definitions are hoisted once.
-    let mut header_types: Vec<&syn::Type> = Vec::new();
-    for ty in messages.iter().filter_map(|m| m.headers.as_ref()) {
-        if !header_types.contains(&ty) {
-            header_types.push(ty);
+    // Types outside the payload whose definitions `asyncapi_schemas()` must also
+    // hoist. Variants often share one, so each is listed once.
+    let mut hoisted_types: Vec<syn::Type> = Vec::new();
+    for message in &messages {
+        let mqtt = message.mqtt.as_ref();
+        let response_topic = mqtt.and_then(|mqtt| match &mqtt.response_topic {
+            Some(crate::asyncapi_attrs::ResponseTopicMeta::Reference(path)) => Some(path),
+            _ => None,
+        });
+        let correlation_data = mqtt.and_then(|mqtt| mqtt.correlation_data.as_ref());
+        let binding_types = [response_topic, correlation_data]
+            .into_iter()
+            .flatten()
+            .map(|path| syn::parse_quote!(#path));
+
+        for ty in message.headers.iter().cloned().chain(binding_types) {
+            if !hoisted_types.contains(&ty) {
+                hoisted_types.push(ty);
+            }
         }
     }
 
     // Emitted only when used, so other types don't get a dead-code warning.
-    let headers_schema_fn = if header_types.is_empty() {
+    let split_schema_fn = if hoisted_types.is_empty() {
         quote! {}
     } else {
         quote! {
-            /// Schema for a headers type, and the shared definitions it refers to.
-            fn headers_schema<T: schemars::JsonSchema>() -> (serde_json::Value, serde_json::Value) {
+            /// Schema for `T`, and separately the shared definitions it refers to.
+            fn split_schema<T: schemars::JsonSchema>() -> (serde_json::Value, serde_json::Value) {
                 let mut schema = serde_json::to_value(schemars::schema_for!(T))
                     .expect("Failed to serialize schema");
                 rewrite_defs_refs(&mut schema);
+                let defs = schema
+                    .as_object_mut()
+                    .and_then(|obj| obj.remove("$defs"))
+                    .unwrap_or_default();
+                (schema, defs)
+            }
+        }
+    };
+    let headers_schema_fn = if messages.iter().all(|m| m.headers.is_none()) {
+        quote! {}
+    } else {
+        quote! {
+            /// Schema for a headers type, which must describe a map.
+            fn headers_schema<T: schemars::JsonSchema>() -> serde_json::Value {
+                let (mut schema, _) = split_schema::<T>();
 
-                // The spec requires headers to be a map. A schema with no `type`
-                // (a oneOf, say) can still describe one, so only a wrong type fails.
+                // A schema with no `type` (a oneOf, say) can still describe a
+                // map, so only a wrong type fails.
                 if let Some(ty) = schema.get("type") {
                     if ty != "object" {
                         panic!(
@@ -589,13 +618,10 @@ pub fn derive_to_asyncapi_message(input: TokenStream) -> TokenStream {
                         );
                     }
                 }
-
-                let mut defs = serde_json::Value::Null;
                 if let Some(obj) = schema.as_object_mut() {
                     obj.remove("$schema");
-                    defs = obj.remove("$defs").unwrap_or_default();
                 }
-                (schema, defs)
+                schema
             }
         }
     };
@@ -629,15 +655,10 @@ pub fn derive_to_asyncapi_message(input: TokenStream) -> TokenStream {
                 }
                 Some(crate::asyncapi_attrs::ResponseTopicMeta::Reference(r)) => {
                     quote! {
-                        Some(asyncapi_rust::MqttResponseTopic::Schema({
-                            let schema = schemars::schema_for!(#r);
-
-                            let schema_json = serde_json::to_value(&schema)
-                                .expect("Failed to serialize schema");
-
-                            serde_json::from_value(schema_json)
+                        Some(asyncapi_rust::MqttResponseTopic::Schema(
+                            serde_json::from_value(split_schema::<#r>().0)
                                 .expect("Failed to deserialize schema")
-                        }))
+                        ))
                     }
                 }
                 _ => quote! { None },
@@ -645,15 +666,10 @@ pub fn derive_to_asyncapi_message(input: TokenStream) -> TokenStream {
 
             let correlation_data = if let Some(c) = &mqtt.correlation_data {
                 quote! {
-                    Some({
-                        let schema = schemars::schema_for!(#c);
-
-                        let schema_json = serde_json::to_value(&schema)
-                            .expect("Failed to serialize schema");
-
-                        serde_json::from_value::<asyncapi_rust::Schema>(schema_json)
+                    Some(
+                        serde_json::from_value::<asyncapi_rust::Schema>(split_schema::<#c>().0)
                             .expect("Failed to deserialize schema")
-                    })
+                    )
                 }
             } else {
                 quote! { None }
@@ -714,6 +730,7 @@ pub fn derive_to_asyncapi_message(input: TokenStream) -> TokenStream {
                 }
             }
 
+            #split_schema_fn
             #headers_schema_fn
 
             impl #name {
@@ -735,7 +752,7 @@ pub fn derive_to_asyncapi_message(input: TokenStream) -> TokenStream {
                 /// Return shared schema definitions for this type, keyed by name.
                 ///
                 /// These are the `$defs` that schemars generates for sub-types referenced
-                /// by this type's variants and their headers. The `AsyncApi` derive collects them into
+                /// by this type's variants, headers and bindings. The `AsyncApi` derive collects them into
                 /// `components.schemas` so message payloads can reference them via
                 /// `#/components/schemas/X` instead of embedding them inline.
                 pub fn asyncapi_schemas() -> asyncapi_rust::indexmap::IndexMap<String, asyncapi_rust::Schema>
@@ -758,7 +775,7 @@ pub fn derive_to_asyncapi_message(input: TokenStream) -> TokenStream {
                         }
                     }
                     #({
-                        let (_, defs) = headers_schema::<#header_types>();
+                        let (_, defs) = split_schema::<#hoisted_types>();
                         for (name, def) in defs.as_object().into_iter().flatten() {
                             if let Ok(s) = serde_json::from_value::<asyncapi_rust::Schema>(def.clone()) {
                                 result.entry(name.clone()).or_insert(s);
