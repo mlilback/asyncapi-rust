@@ -1,7 +1,7 @@
 //! Utilities for parsing asyncapi attributes
 
 use crate::extensions::{ExtensionMeta, parse_extensions_into};
-use syn::{Attribute, Path};
+use syn::{Attribute, LitStr, Path, Type};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ResponseTopicMeta {
@@ -24,6 +24,14 @@ pub struct MqttMessageBindingsMeta {
     pub binding_version: Option<String>,
 }
 
+/// `correlation_id(...)` on a message
+#[derive(Clone, Debug)]
+pub struct CorrelationIdMeta {
+    pub location: String,
+    pub description: Option<String>,
+    pub extensions: Vec<ExtensionMeta>,
+}
+
 /// AsyncAPI metadata extracted from attributes
 #[derive(Debug, Default, Clone)]
 pub struct AsyncApiMeta {
@@ -39,6 +47,9 @@ pub struct AsyncApiMeta {
     /// `#[asyncapi_tag(...)]` declarations on the API struct.
     pub tags: Vec<String>,
     pub mqtt: Option<MqttMessageBindingsMeta>,
+    /// Type whose JSON schema describes the application headers
+    pub headers: Option<Type>,
+    pub correlation_id: Option<CorrelationIdMeta>,
     /// Specification extensions from `extensions("x-..." = ...)`
     pub extensions: Vec<ExtensionMeta>,
 }
@@ -52,6 +63,72 @@ fn parse_response_topic(expr: syn::Expr) -> Option<ResponseTopicMeta> {
         syn::Expr::Path(expr_path) => Some(ResponseTopicMeta::Reference(expr_path.path)),
         _ => None,
     }
+}
+
+/// Whether `expr` is a runtime expression the spec allows:
+/// `$message.header#<pointer>` or `$message.payload#<pointer>`, where the
+/// pointer is an RFC 6901 JSON Pointer.
+///
+/// The spec's grammar makes the fragment optional, but its published JSON
+/// Schema rejects an expression without one, so it is required here.
+fn is_runtime_expression(expr: &str) -> bool {
+    let Some(pointer) = expr
+        .strip_prefix("$message.header#")
+        .or_else(|| expr.strip_prefix("$message.payload#"))
+    else {
+        return false;
+    };
+    // `~` may only appear as the escapes `~0` and `~1`
+    (pointer.is_empty() || pointer.starts_with('/'))
+        && pointer
+            .split('~')
+            .skip(1)
+            .all(|rest| rest.starts_with(['0', '1']))
+}
+
+/// Extract `correlation_id(location = "...", description = "...", extensions(...))`
+fn extract_correlation_id(nested: &syn::meta::ParseNestedMeta) -> syn::Result<CorrelationIdMeta> {
+    let mut location = None;
+    let mut description = None;
+    let mut extensions = Vec::new();
+
+    nested.parse_nested_meta(|inner| {
+        if inner.path.is_ident("location") {
+            let s: LitStr = inner.value()?.parse()?;
+            if !is_runtime_expression(&s.value()) {
+                return Err(syn::Error::new(
+                    s.span(),
+                    "`location` must be a runtime expression: `$message.header#/...` or \
+                     `$message.payload#/...`, e.g. `\"$message.header#/correlationId\"`",
+                ));
+            }
+            location = Some(s.value());
+        } else if inner.path.is_ident("description") {
+            let s: LitStr = inner.value()?.parse()?;
+            description = Some(s.value());
+        } else if inner.path.is_ident("extensions") {
+            parse_extensions_into(&inner, &mut extensions)?;
+        } else {
+            return Err(inner.error(
+                "unknown `correlation_id` field; expected `location`, `description` or `extensions`",
+            ));
+        }
+        Ok(())
+    })?;
+
+    let Some(location) = location else {
+        return Err(syn::Error::new_spanned(
+            &nested.path,
+            "`correlation_id(...)` requires `location = \"...\"`, \
+             e.g. `location = \"$message.header#/correlationId\"`",
+        ));
+    };
+
+    Ok(CorrelationIdMeta {
+        location,
+        description,
+        extensions,
+    })
 }
 
 /// Extract asyncapi metadata from `#[asyncapi(...)]` attributes.
@@ -93,6 +170,10 @@ pub fn extract_asyncapi_meta(attrs: &[Attribute]) -> syn::Result<AsyncApiMeta> {
                 let names: Punctuated<syn::LitStr, Token![,]> =
                     content.parse_terminated(|stream| stream.parse(), Token![,])?;
                 meta.tags = names.into_iter().map(|lit| lit.value()).collect();
+            } else if nested.path.is_ident("headers") {
+                meta.headers = Some(nested.value()?.parse()?);
+            } else if nested.path.is_ident("correlation_id") {
+                meta.correlation_id = Some(extract_correlation_id(&nested)?);
             } else if nested.path.is_ident("extensions") {
                 parse_extensions_into(&nested, &mut meta.extensions)?;
             } else if nested.path.is_ident("triggers_binary") {
@@ -242,6 +323,76 @@ mod tests {
 
         let meta = extract_asyncapi_meta(&attrs).unwrap();
         assert_eq!(meta.message_name, Some("CurrentEditorResponse".to_string()));
+    }
+
+    #[test]
+    fn test_extract_headers_and_correlation_id() {
+        let attrs: Vec<Attribute> = vec![parse_quote! {
+            #[asyncapi(
+                headers = common::Envelope<Trace>,
+                correlation_id(
+                    location = "$message.header#/correlationId",
+                    description = "Matches a reply to its request",
+                    extensions("x-generated" = true)
+                ),
+                summary = "after"
+            )]
+        }];
+
+        let meta = extract_asyncapi_meta(&attrs).unwrap();
+        let expected: Type = parse_quote!(common::Envelope<Trace>);
+        assert_eq!(meta.headers, Some(expected));
+        let correlation_id = meta.correlation_id.unwrap();
+        assert_eq!(correlation_id.location, "$message.header#/correlationId");
+        assert_eq!(
+            correlation_id.description.as_deref(),
+            Some("Matches a reply to its request")
+        );
+        assert_eq!(correlation_id.extensions.len(), 1);
+        assert_eq!(meta.summary.as_deref(), Some("after"));
+    }
+
+    #[test]
+    fn test_correlation_id_errors() {
+        let error = |attr: Attribute| extract_asyncapi_meta(&[attr]).unwrap_err().to_string();
+
+        assert!(
+            error(parse_quote! { #[asyncapi(correlation_id(description = "no location"))] })
+                .contains("requires `location")
+        );
+        assert!(
+            error(parse_quote! { #[asyncapi(correlation_id(location = "correlationId"))] })
+                .contains("must be a runtime expression")
+        );
+        assert!(
+            error(parse_quote! {
+                #[asyncapi(correlation_id(locaton = "$message.header#/id"))]
+            })
+            .contains("unknown `correlation_id` field")
+        );
+    }
+
+    #[test]
+    fn test_runtime_expressions() {
+        for valid in [
+            "$message.header#/correlationId",
+            "$message.payload#/meta/id",
+            "$message.header#/a~1b~0c",
+            "$message.payload#",
+        ] {
+            assert!(is_runtime_expression(valid), "{valid}");
+        }
+        for invalid in [
+            "",
+            "$message.header",
+            "$message.headers#/id",
+            "$message.header#id",
+            "$message.header/id",
+            "$message.header#/a~2",
+            "$message.header#/a~",
+        ] {
+            assert!(!is_runtime_expression(invalid), "{invalid}");
+        }
     }
 
     #[test]

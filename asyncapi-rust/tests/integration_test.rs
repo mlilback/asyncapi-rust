@@ -1830,3 +1830,138 @@ fn test_security_schemes_round_trip() {
         doc["components"]["securitySchemes"]
     );
 }
+
+mod message_headers {
+    use super::*;
+
+    #[derive(Serialize, Deserialize, JsonSchema)]
+    pub struct Trace {
+        pub span: String,
+    }
+
+    #[derive(Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "camelCase")]
+    pub struct Headers {
+        pub correlation_id: String,
+        pub trace: Trace,
+    }
+
+    #[derive(Serialize, Deserialize, JsonSchema, ToAsyncApiMessage)]
+    #[serde(tag = "type")]
+    pub enum Event {
+        #[asyncapi(
+            headers = Headers,
+            correlation_id(
+                location = "$message.header#/correlationId",
+                description = "Request ID",
+                extensions("x-generated" = true)
+            )
+        )]
+        Asked {
+            text: String,
+        },
+        #[asyncapi(headers = std::collections::HashMap<String, String>)]
+        Answered {
+            text: String,
+        },
+        Plain {
+            text: String,
+        },
+    }
+
+    #[derive(AsyncApi)]
+    #[asyncapi(title = "Headers", version = "1.0.0")]
+    #[asyncapi_messages(Event)]
+    struct HeadersApi;
+
+    #[test]
+    fn test_headers_and_correlation_id_are_emitted_per_message() {
+        let json = serde_json::to_value(HeadersApi::asyncapi_spec()).unwrap();
+        let messages = &json["components"]["messages"];
+
+        let asked = &messages["Asked"];
+        assert_eq!(asked["headers"]["type"], "object");
+        assert_eq!(
+            asked["headers"]["properties"]["correlationId"]["type"],
+            "string"
+        );
+        assert_eq!(
+            asked["correlationId"],
+            serde_json::json!({
+                "location": "$message.header#/correlationId",
+                "description": "Request ID",
+                "x-generated": true
+            })
+        );
+        // Headers must not leak into the payload
+        assert!(
+            asked["payload"]["properties"]
+                .get("correlationId")
+                .is_none()
+        );
+
+        let answered = &messages["Answered"];
+        assert_eq!(
+            answered["headers"]["additionalProperties"]["type"],
+            "string"
+        );
+        assert!(answered.get("correlationId").is_none());
+
+        let plain = messages["Plain"].as_object().unwrap();
+        assert!(!plain.contains_key("headers") && !plain.contains_key("correlationId"));
+    }
+
+    #[test]
+    fn test_header_definitions_are_hoisted_into_components() {
+        let json = serde_json::to_value(HeadersApi::asyncapi_spec()).unwrap();
+        let headers = &json["components"]["messages"]["Asked"]["headers"];
+
+        assert_eq!(
+            headers["properties"]["trace"]["$ref"],
+            "#/components/schemas/Trace"
+        );
+        assert!(headers.get("$defs").is_none() && headers.get("$schema").is_none());
+        assert_eq!(
+            json["components"]["schemas"]["Trace"]["properties"]["span"]["type"],
+            "string"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "message headers must be a map of key-value pairs")]
+    fn test_non_map_headers_panic() {
+        #[derive(Serialize, Deserialize, JsonSchema, ToAsyncApiMessage)]
+        #[asyncapi(headers = String)]
+        struct BadHeaders {
+            text: String,
+        }
+
+        BadHeaders::asyncapi_messages();
+    }
+
+    #[test]
+    fn test_correlation_id_round_trip() {
+        use asyncapi_rust::{CorrelationIdRef, Message};
+
+        let inline = serde_json::json!({
+            "headers": { "type": "object" },
+            "correlationId": { "location": "$message.payload#/id" }
+        });
+        let message: Message = serde_json::from_value(inline.clone()).unwrap();
+        assert!(matches!(
+            message.correlation_id,
+            Some(CorrelationIdRef::Inline(_))
+        ));
+        assert_eq!(serde_json::to_value(&message).unwrap(), inline);
+
+        let reference = serde_json::json!({
+            "correlationId": { "$ref": "#/components/correlationIds/default" }
+        });
+        let message: Message = serde_json::from_value(reference.clone()).unwrap();
+        assert!(matches!(
+            message.correlation_id,
+            Some(CorrelationIdRef::Reference { .. })
+        ));
+        assert_eq!(serde_json::to_value(&message).unwrap(), reference);
+    }
+}

@@ -102,6 +102,10 @@
 //! - `title = "..."` - Human-readable title (defaults to message name)
 //! - `content_type = "..."` - Content type (defaults to "application/json")
 //! - `triggers_binary` - Flag for binary messages (sets content_type to "application/octet-stream")
+//! - `headers = Type` - Type describing the application headers; must implement `JsonSchema`
+//!   and serialize as a map
+//! - `correlation_id(location = "...", description = "...")` - Where to find the ID that traces
+//!   or matches this message, e.g. `location = "$message.header#/correlationId"`
 //! - `tags = ["a", "b"]` - Tag names declared with `#[asyncapi_tag(...)]` on the API struct
 //! - `extensions("x-..." = value, ...)` - Specification extensions (optional; see below)
 //!
@@ -255,7 +259,7 @@
 //! ### `extensions(...)`: specification extensions
 //!
 //! Every attribute above, and the nested `variable(...)`, `parameter(...)`,
-//! `reply(...)` and `address(...)`, accepts `extensions(...)` to add `x-` fields to
+//! `reply(...)`, `address(...)` and `correlation_id(...)`, accepts `extensions(...)` to add `x-` fields to
 //! the object it generates. Keys must start with `x-`. Each value goes to
 //! `serde_json::json!`, so it can be any JSON value written inline or a Rust
 //! expression:
@@ -371,6 +375,8 @@ pub fn derive_to_asyncapi_message(input: TokenStream) -> TokenStream {
         content_type: Option<String>,
         triggers_binary: bool,
         mqtt: Option<crate::asyncapi_attrs::MqttMessageBindingsMeta>,
+        headers: Option<syn::Type>,
+        correlation_id: Option<crate::asyncapi_attrs::CorrelationIdMeta>,
         tags: Vec<String>,
         extensions: Vec<crate::extensions::ExtensionMeta>,
     }
@@ -378,6 +384,20 @@ pub fn derive_to_asyncapi_message(input: TokenStream) -> TokenStream {
     // Parse enum variants or struct
     let messages = match &input.data {
         Data::Enum(data_enum) => {
+            // Each variant is a message, so metadata on the enum itself is not
+            // read. Say so instead of dropping these two silently.
+            if let Ok(meta) = extract_asyncapi_meta(&input.attrs)
+                && (meta.headers.is_some() || meta.correlation_id.is_some())
+            {
+                return syn::Error::new_spanned(
+                    name,
+                    "`headers` and `correlation_id` describe a single message; \
+                     put them on the enum's variants",
+                )
+                .to_compile_error()
+                .into();
+            }
+
             let mut message_metas = Vec::new();
 
             for variant in &data_enum.variants {
@@ -417,6 +437,8 @@ pub fn derive_to_asyncapi_message(input: TokenStream) -> TokenStream {
                     content_type: asyncapi_meta.content_type,
                     triggers_binary: asyncapi_meta.triggers_binary,
                     mqtt: asyncapi_meta.mqtt,
+                    headers: asyncapi_meta.headers,
+                    correlation_id: asyncapi_meta.correlation_id,
                     tags: asyncapi_meta.tags,
                     extensions: asyncapi_meta.extensions,
                 });
@@ -445,6 +467,8 @@ pub fn derive_to_asyncapi_message(input: TokenStream) -> TokenStream {
                 content_type: asyncapi_meta.content_type,
                 triggers_binary: asyncapi_meta.triggers_binary,
                 mqtt: asyncapi_meta.mqtt,
+                headers: asyncapi_meta.headers,
+                correlation_id: asyncapi_meta.correlation_id,
                 tags: asyncapi_meta.tags,
                 extensions: asyncapi_meta.extensions,
             }]
@@ -512,6 +536,69 @@ pub fn derive_to_asyncapi_message(input: TokenStream) -> TokenStream {
             }
         }
     });
+
+    let message_headers = messages.iter().map(|m| match &m.headers {
+        Some(ty) => quote! { serde_json::from_value(headers_schema::<#ty>().0).ok() },
+        None => quote! { None },
+    });
+
+    let message_correlation_ids = messages.iter().map(|m| match &m.correlation_id {
+        Some(correlation_id) => {
+            let location = &correlation_id.location;
+            let description = optional_string(&correlation_id.description);
+            let extensions = extensions_tokens(&correlation_id.extensions);
+            quote! {
+                Some(asyncapi_rust::CorrelationIdRef::Inline(asyncapi_rust::CorrelationId {
+                    location: #location.to_string(),
+                    description: #description,
+                    extensions: #extensions,
+                }))
+            }
+        }
+        None => quote! { None },
+    });
+
+    // Variants often share one headers type; its definitions are hoisted once.
+    let mut header_types: Vec<&syn::Type> = Vec::new();
+    for ty in messages.iter().filter_map(|m| m.headers.as_ref()) {
+        if !header_types.contains(&ty) {
+            header_types.push(ty);
+        }
+    }
+
+    // Emitted only when used, so other types don't get a dead-code warning.
+    let headers_schema_fn = if header_types.is_empty() {
+        quote! {}
+    } else {
+        quote! {
+            /// Schema for a headers type, and the shared definitions it refers to.
+            fn headers_schema<T: schemars::JsonSchema>() -> (serde_json::Value, serde_json::Value) {
+                let mut schema = serde_json::to_value(schemars::schema_for!(T))
+                    .expect("Failed to serialize schema");
+                rewrite_defs_refs(&mut schema);
+
+                // The spec requires headers to be a map. A schema with no `type`
+                // (a oneOf, say) can still describe one, so only a wrong type fails.
+                if let Some(ty) = schema.get("type") {
+                    if ty != "object" {
+                        panic!(
+                            "asyncapi-rust: message headers must be a map of key-value pairs, \
+                             but the schema for `{}` has type {}",
+                            std::any::type_name::<T>(),
+                            ty
+                        );
+                    }
+                }
+
+                let mut defs = serde_json::Value::Null;
+                if let Some(obj) = schema.as_object_mut() {
+                    obj.remove("$schema");
+                    defs = obj.remove("$defs").unwrap_or_default();
+                }
+                (schema, defs)
+            }
+        }
+    };
 
     let message_extensions = messages.iter().map(|m| extensions_tokens(&m.extensions));
 
@@ -627,6 +714,8 @@ pub fn derive_to_asyncapi_message(input: TokenStream) -> TokenStream {
                 }
             }
 
+            #headers_schema_fn
+
             impl #name {
                 /// Get AsyncAPI message names for this type
                 pub fn asyncapi_message_names() -> Vec<&'static str> {
@@ -646,7 +735,7 @@ pub fn derive_to_asyncapi_message(input: TokenStream) -> TokenStream {
                 /// Return shared schema definitions for this type, keyed by name.
                 ///
                 /// These are the `$defs` that schemars generates for sub-types referenced
-                /// by this type's variants. The `AsyncApi` derive collects them into
+                /// by this type's variants and their headers. The `AsyncApi` derive collects them into
                 /// `components.schemas` so message payloads can reference them via
                 /// `#/components/schemas/X` instead of embedding them inline.
                 pub fn asyncapi_schemas() -> asyncapi_rust::indexmap::IndexMap<String, asyncapi_rust::Schema>
@@ -668,6 +757,14 @@ pub fn derive_to_asyncapi_message(input: TokenStream) -> TokenStream {
                             }
                         }
                     }
+                    #({
+                        let (_, defs) = headers_schema::<#header_types>();
+                        for (name, def) in defs.as_object().into_iter().flatten() {
+                            if let Ok(s) = serde_json::from_value::<asyncapi_rust::Schema>(def.clone()) {
+                                result.entry(name.clone()).or_insert(s);
+                            }
+                        }
+                    })*
                     result
                 }
 
@@ -733,6 +830,9 @@ pub fn derive_to_asyncapi_message(input: TokenStream) -> TokenStream {
                     let descriptions: &[Option<String>] = &[#(#message_descriptions),*];
                     let content_types: &[Option<String>] = &[#(#message_content_types),*];
                     let bindings: &[Option<asyncapi_rust::MessageBindings>] = &[#(#message_mqtt_bindings),*];
+                    let headers: &[Option<asyncapi_rust::Schema>] = &[#(#message_headers),*];
+                    let correlation_ids: &[Option<asyncapi_rust::CorrelationIdRef>] =
+                        &[#(#message_correlation_ids),*];
                     let tags: &[Option<Vec<asyncapi_rust::TagRef>>] = &[#(#message_tags),*];
                     let mut extensions: Vec<
                         asyncapi_rust::indexmap::IndexMap<String, asyncapi_rust::serde_json::Value>,
@@ -760,6 +860,8 @@ pub fn derive_to_asyncapi_message(input: TokenStream) -> TokenStream {
                             summary: summaries[i].clone(),
                             description: descriptions[i].clone(),
                             content_type: content_types[i].clone(),
+                            headers: headers[i].clone(),
+                            correlation_id: correlation_ids[i].clone(),
                             payload,
                             bindings: bindings[i].clone(),
                             tags: tags[i].clone(),

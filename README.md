@@ -12,6 +12,7 @@ Generate AsyncAPI documentation directly from your Rust code using procedural ma
 ## Table of Contents
 
 - [Features](#features)
+- [Migrating from 0.7.x](#migrating-from-07x)
 - [Migrating from 0.6.x](#migrating-from-06x)
 - [Migrating from 0.5.x](#migrating-from-05x)
 - [Migrating from 0.4.x](#migrating-from-04x)
@@ -21,6 +22,7 @@ Generate AsyncAPI documentation directly from your Rust code using procedural ma
   - [Message Integration](#message-integration)
   - [Server Variables and Channel Parameters](#server-variables-and-channel-parameters)
   - [Message Naming and Disambiguation](#message-naming-and-disambiguation)
+  - [Message Headers and Correlation IDs](#message-headers-and-correlation-ids)
   - [Request/Reply Operations](#requestreply-operations)
   - [Tags](#tags)
   - [Specification Extensions](#specification-extensions)
@@ -50,7 +52,14 @@ Generate AsyncAPI documentation directly from your Rust code using procedural ma
 - 🔌 **Protocol bindings**: MQTT server, operation, and message bindings (more protocols planned)
 - 🏷️ **Tags**: Declare once, reference from servers, channels, operations, and messages
 - 🧩 **Specification extensions**: Add `x-` fields to any generated object
+- 📨 **Message headers and correlation IDs**: Describe headers with a Rust type
 - 🔐 **Security schemes**: API keys, HTTP auth, OAuth2, OpenID Connect and SASL, checked at compile time
+
+## Migrating from 0.7.x
+
+**New in 0.8.0:** message headers and correlation IDs.
+
+`Message` gained `headers` and `correlation_id` fields. Both are `Option<_>`, and `Message` derives `Default`, so only exhaustive struct literals need updating; add `..Default::default()`. The new model types are `CorrelationId` and `CorrelationIdRef`.
 
 ## Migrating from 0.6.x
 
@@ -297,6 +306,32 @@ Both messages appear in `components.messages` under distinct keys (`GetInfo` and
 - `message_name = "CustomName"`: Override the default (variant ident) for a single variant
 - An empty serde rename (`#[serde(rename = "")]`) automatically falls back to the variant identifier — no override needed
 
+### Message Headers and Correlation IDs
+
+`headers` takes a Rust type whose JSON schema describes the message's application headers. `correlation_id(...)` says where to find the ID used to trace a message or match a reply to its request:
+
+```rust
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestHeaders {
+    /// Set by the client, echoed in the reply
+    correlation_id: String,
+    tenant: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema, ToAsyncApiMessage)]
+#[serde(tag = "type")]
+pub enum Question {
+    #[asyncapi(
+        headers = RequestHeaders,
+        correlation_id(location = "$message.header#/correlationId", description = "Matches an answer to its question")
+    )]
+    Ask { text: String },
+}
+```
+
+On an enum, put both on the variants, since each variant is its own message. `location` is a runtime expression, `$message.header#/...` or `$message.payload#/...`, and anything else is a compile error. Whether the field it points to exists is not checked. The headers type has to serialize as a map; generating the spec panics if its schema is some other type. Protocol headers don't belong here, only the ones your application defines. See [`examples/message_headers.rs`](asyncapi-rust/examples/message_headers.rs).
+
 ### Request/Reply Operations
 
 Operations that expect an answer describe it with `reply(...)`:
@@ -385,7 +420,7 @@ Tags on messages are the one exception: `ToAsyncApiMessage` can't see the API st
 
 ### Specification Extensions
 
-AsyncAPI lets most objects carry extra fields whose names start with `x-`. Add them with `extensions(...)` on any of the attributes, including the nested `variable(...)`, `parameter(...)`, `reply(...)`, and `address(...)`. `#[asyncapi(...)]` on the API struct takes `extensions(...)` for the document root and `info_extensions(...)` for `info`:
+AsyncAPI lets most objects carry extra fields whose names start with `x-`. Add them with `extensions(...)` on any of the attributes, including the nested `variable(...)`, `parameter(...)`, `reply(...)`, `address(...)`, and `correlation_id(...)`. `#[asyncapi(...)]` on the API struct takes `extensions(...)` for the document root and `info_extensions(...)` for `info`:
 
 ```rust
 const MAX_ROOMS: u32 = 50;
@@ -496,6 +531,7 @@ See working examples in the `examples/` directory:
 - **`server_variables.rs`** - Server variables and channel parameters for dynamic paths
 - **`mqtt_bindings.rs`** - MQTT server, operation, and message protocol bindings
 - **`request_reply.rs`** - Request/reply operations with `reply(...)`
+- **`message_headers.rs`** - Message headers and correlation IDs
 - **`tags.rs`** - Reusable tags on servers, channels, operations, and messages
 - **`security.rs`** - Security schemes on servers and operations
 - **`asyncapi_derive.rs`** - Using `#[derive(AsyncApi)]` for specs

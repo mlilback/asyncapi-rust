@@ -674,6 +674,21 @@ pub struct Message {
     #[serde(rename = "contentType", skip_serializing_if = "Option::is_none")]
     pub content_type: Option<String>,
 
+    /// Application headers schema
+    ///
+    /// Must describe a map of key-value pairs. Per the specification this covers
+    /// headers the application defines, not the protocol's own.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub headers: Option<Schema>,
+
+    /// Where to find the ID used to trace or match this message
+    #[serde(
+        rename = "correlationId",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    pub correlation_id: Option<CorrelationIdRef>,
+
     /// Message payload schema
     ///
     /// JSON Schema defining the structure of the message payload
@@ -687,6 +702,71 @@ pub struct Message {
     /// Tags categorizing this message
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub tags: Option<Vec<TagRef>>,
+
+    /// Specification extensions: `x-` fields, emitted inline on this object
+    ///
+    /// Only keys starting with `x-` are serialized or deserialized; any other
+    /// key is skipped so it can never collide with a field the spec defines.
+    #[serde(
+        flatten,
+        default,
+        serialize_with = "crate::extensions::serialize",
+        deserialize_with = "crate::extensions::deserialize",
+        skip_serializing_if = "IndexMap::is_empty"
+    )]
+    pub extensions: IndexMap<String, serde_json::Value>,
+}
+
+/// A correlation ID reference, or an inline correlation ID
+///
+/// The `ToAsyncApiMessage` derive always emits [`CorrelationIdRef::Inline`];
+/// [`CorrelationIdRef::Reference`] exists so documents that use `$ref` here parse.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum CorrelationIdRef {
+    /// Reference to a correlation ID defined elsewhere
+    ///
+    /// Format: "#/components/correlationIds/{name}"
+    Reference {
+        /// $ref path
+        #[serde(rename = "$ref")]
+        reference: String,
+    },
+    /// Inline correlation ID definition
+    Inline(CorrelationId),
+}
+
+/// Location of the ID used for message tracing or matching
+///
+/// Corresponds to the AsyncAPI 3.0 [Correlation ID Object].
+///
+/// [Correlation ID Object]: https://www.asyncapi.com/docs/reference/specification/v3.0.0#correlationIdObject
+///
+/// # Example
+///
+/// ```rust
+/// use asyncapi_rust_models::{CorrelationId, CorrelationIdRef, Message};
+///
+/// let message = Message {
+///     name: Some("Question".to_string()),
+///     correlation_id: Some(CorrelationIdRef::Inline(CorrelationId {
+///         location: "$message.header#/correlationId".to_string(),
+///         ..Default::default()
+///     })),
+///     ..Default::default()
+/// };
+///
+/// let json = serde_json::to_value(&message).unwrap();
+/// assert_eq!(json["correlationId"]["location"], "$message.header#/correlationId");
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CorrelationId {
+    /// Runtime expression, e.g. `$message.header#/correlationId`
+    pub location: String,
+
+    /// Human-readable description of the identifier
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 
     /// Specification extensions: `x-` fields, emitted inline on this object
     ///
