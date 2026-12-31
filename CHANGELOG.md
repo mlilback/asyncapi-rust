@@ -23,6 +23,8 @@
 
 - Release with cargo publish --workspace and keep changelog fixes
 
+- Correct the schemars version in the crate install snippet
+
 
 
 
